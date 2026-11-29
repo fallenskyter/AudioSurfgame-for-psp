@@ -32,26 +32,28 @@ PSP_HEAP_SIZE_KB(-1024);
 /* ---------- настройки геймплея ---------- */
 #define WIN        1024     /* окно анализа в сэмплах */
 #define SPEED      14.0f    /* юниты/сек */
-#define LW         1.2f     /* ширина полосы */
-#define NLANES     5
+#define LW         1.8f     /* ширина полосы */
+#define NLANES     3
+#define LC         ((NLANES - 1) * 0.5f) /* центр в индексах полос */
 #define VIS        5.0f     /* сколько секунд трассы видно вперёд */
 #define HILL       6.0f     /* высота горок */
 #define SHIP_SPD   8.0f     /* полос/сек */
 #define PREROLL    2.5      /* секунд перед стартом музыки */
 #define SYNC_OFFSET 0.0     /* подкрути, если блоки не попадают в бит (сек) */
-#define GC 5
-#define GR 7
+#define GC 3
+#define GR 8
 
 /* u8/u32 берутся из psptypes.h */
 typedef struct { u32 c; float x, y, z; } V;
 typedef struct { float x, y, z; } P;
-typedef struct { float t; float r; u8 col, lane, gray, done; } Blk;
+typedef struct { float t; float r; u8 col, lane, gray, done, bonus; } Blk;
 
 #define RGB(r,g,b) (0xff000000u | ((u32)(b) << 16) | ((u32)(g) << 8) | (u32)(r))
 static const u32 PAL[5] = {
     RGB(255, 50, 60), RGB(255, 170, 30), RGB(80, 230, 80), RGB(50, 200, 255), RGB(190, 80, 255)
 };
 #define GRAY RGB(130, 130, 130)
+#define GOLD RGB(255, 215, 60)
 
 /* ---------- колбэк выхода ---------- */
 static int exit_cb(int a, int b, void *c) { sceKernelExitGame(); return 0; }
@@ -277,7 +279,9 @@ static float idx_f(const float *a, double t) {
     float f = (float)(p - i);
     return a[i] * (1 - f) + a[i + 1] * f;
 }
-static float hgt(double t) { return -HILL * idx_f(intA, t); }
+static float hgt(double t) {
+    return -HILL * idx_f(intA, t) + 4.5f * sinf((float)t * 0.55f + curve_ph2) + 1.8f * sinf((float)t * 1.1f + curve_ph1);
+}
 static float band_f(int b, double t) {
     double p = t * arate / WIN;
     if (p < 0) p = 0;
@@ -483,7 +487,7 @@ static int load_track(const char *path, const char *title) {
     free(sr);
 
     rs = (unsigned)n * 2654435761u;
-    int lane = 2;
+    int lane = NLANES / 2;
     float lastt = 0;
     for (int i = 0; i < nblk; i++) {
         Blk *k = &blk[i];
@@ -494,6 +498,7 @@ static int load_track(const char *path, const char *title) {
         if (k->t > 4.0f && I > 0.45f && (int)(rnd() % 100) < (int)((I - 0.4f) * 60)) k->gray = 1;
         if (mode != 0) k->gray = 0;
         if (mode == 2) k->col = 0;
+        if (!k->gray && mode != 2 && i % 23 == 11) k->bonus = 1;
         float dt = k->t - lastt;
         int ms = (int)(dt * 6.0f);
         if (ms < 1) ms = 1;
@@ -615,6 +620,13 @@ static u32 hit_col;
 static double drop_start = -100, drop_end = -100;
 static int next_drop;
 static float shake;
+#define OD_LEN 6.0
+static double od_until = -100, perfect_until = -100;
+static int perfects;
+static double magnet_until = -100;
+#define MAGNET_LEN 4.0
+static double glow_t[NLANES];
+static u32 glow_c[NLANES];
 typedef struct { float x, y, z, vx, vy, vz, life; u32 c; } Part;
 static Part parts[64];
 static void spawn(float x, float y, float z, u32 c, int n) {
@@ -814,6 +826,29 @@ static void additive(int on) {
     else { sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0); sceGuDepthMask(0); }
 }
 
+static V *quadC(V *v, u32 c0, P p0, u32 c1, P p1, u32 c2, P p2, u32 c3, P p3) {
+    v = triC(v, c0, p0, c1, p1, c2, p2);
+    return triC(v, c0, p0, c2, p2, c3, p3);
+}
+/* "скруглённый" куб: фаски на рёбрах с плавным переходом света, 60 вершин */
+static V *rbox(V *v, float cx, float by, float cz, float hw, float h, float hd, float b, u32 c) {
+    float x0 = cx - hw, x1 = cx + hw, y0 = by, y1 = by + h, z0 = cz - hd, z1 = cz + hd;
+    float xa = x0 + b, xb = x1 - b, yb = y1 - b, za = z0 + b, zb = z1 - b;
+    u32 ct = shade(c, 1.15f), cf = shade(c, 0.75f), cs = shade(c, 0.5f);
+    v = quadv(v, ct, (P){xa, y1, za}, (P){xb, y1, za}, (P){xb, y1, zb}, (P){xa, y1, zb});
+    v = quadv(v, cf, (P){xa, y0, z1}, (P){xb, y0, z1}, (P){xb, yb, z1}, (P){xa, yb, z1});
+    v = quadv(v, cs, (P){x0, y0, za}, (P){x0, y0, zb}, (P){x0, yb, zb}, (P){x0, yb, za});
+    v = quadv(v, cs, (P){x1, y0, zb}, (P){x1, y0, za}, (P){x1, yb, za}, (P){x1, yb, zb});
+    v = quadC(v, ct, (P){xa, y1, zb}, ct, (P){xb, y1, zb}, cf, (P){xb, yb, z1}, cf, (P){xa, yb, z1});
+    v = quadC(v, ct, (P){xa, y1, za}, ct, (P){xa, y1, zb}, cs, (P){x0, yb, zb}, cs, (P){x0, yb, za});
+    v = quadC(v, ct, (P){xb, y1, zb}, ct, (P){xb, y1, za}, cs, (P){x1, yb, za}, cs, (P){x1, yb, zb});
+    v = quadC(v, cf, (P){xa, y0, z1}, cf, (P){xa, yb, z1}, cs, (P){x0, yb, zb}, cs, (P){x0, y0, zb});
+    v = quadC(v, cf, (P){xb, yb, z1}, cf, (P){xb, y0, z1}, cs, (P){x1, y0, zb}, cs, (P){x1, yb, zb});
+    v = triC(v, ct, (P){xa, y1, zb}, cf, (P){xa, yb, z1}, cs, (P){x0, yb, zb});
+    v = triC(v, ct, (P){xb, y1, zb}, cs, (P){x1, yb, zb}, cf, (P){xb, yb, z1});
+    return v;
+}
+
 static void draw_ship(int fl, u32 acc, double now) {
     const ShipDef *d = &SHIPS[ship_sel];
     u32 body = RGB(58, 64, 84);
@@ -972,10 +1007,17 @@ static void draw_game(double now, float sx, int chk) {
     int indrop = (now >= drop_start && now < drop_end);
     float en = idx_f(envN, now);
     float inow = idx_f(intA, now);
+    float odk = 0;
+    if (now < od_until) {
+        float a = (float)(now - (od_until - OD_LEN)) * 3, b2 = (float)(od_until - now) * 3;
+        odk = a < b2 ? a : b2;
+        if (odk > 1) odk = 1;
+        if (odk < 0) odk = 0;
+    }
     g_now = now;
     g_c0 = cx_raw(now);
     g_s0 = (cx_raw(now + 0.05) - cx_raw(now - 0.05)) / 0.1f;
-    g_shx = (sx - 2) * LW;
+    g_shx = (sx - LC) * LW;
     g_shy = hgt(now) + 0.25f;
     float shx = g_shx;
 
@@ -998,12 +1040,15 @@ static void draw_game(double now, float sx, int chk) {
 
     sceGumMatrixMode(GU_PROJECTION);
     sceGumLoadIdentity();
-    sceGumPerspective(60.0f, (float)SCR_W / SCR_H, 0.5f, 90.0f);
+    sceGumPerspective(60.0f + 8.0f * odk, (float)SCR_W / SCR_H, 0.5f, 90.0f);
     sceGumMatrixMode(GU_VIEW);
     sceGumLoadIdentity();
     ScePspFVector3 eye = {shx * 0.5f + sinf((float)now * 70) * 0.08f * shake, hgt(now) + 2.4f + cosf((float)now * 83) * 0.06f * shake, 4.5f};
     ScePspFVector3 ctr = {shx * 0.4f + coff(now + 12.0 / SPEED) * 0.7f, hgt(now + 12.0 / SPEED) + 0.2f, -12.0f};
-    ScePspFVector3 up = {0, 1, 0};
+    float roll = -g_s0 * 0.02f;
+    if (roll > 0.3f) roll = 0.3f;
+    if (roll < -0.3f) roll = -0.3f;
+    ScePspFVector3 up = {sinf(roll), cosf(roll), 0};
     sceGumLookAt(&eye, &ctr, &up);
     sceGumMatrixMode(GU_MODEL);
     sceGumLoadIdentity();
@@ -1034,7 +1079,7 @@ static void draw_game(double now, float sx, int chk) {
         double t = base + i * 0.1;
         float z = -(float)(t - now) * SPEED, y = hgt(t), ox = coff(t);
         float I = idx_f(intA, t), eb = idx_f(envN, t);
-        u32 rc = indrop ? rainbow((float)(now * 3 + t * 0.8), 1.0f) : ramp(I);
+        u32 rc = (indrop || now < od_until) ? rainbow((float)(now * 3 + t * 0.8), 1.0f) : ramp(I);
         rc = shade(rc, 0.65f + 0.5f * eb);
         u32 rcb = shade(rc, 1.4f);
         u32 fc = alpha(RGB(3, 3, 9), 0xf0);
@@ -1064,6 +1109,7 @@ static void draw_game(double now, float sx, int chk) {
         int k0 = (int)floor((now - 0.3) / 0.2), k1 = (int)floor((now + VIS) / 0.2);
         int nc = (k1 - k0 + 1) * NLANES;
         V *cv = GMV(nc * 24), *w = cv;
+        V *gq = GMV(nc * 6), *gw = gq;
         for (int k = k0; k <= k1; k++) {
             double ta = k * 0.2 + 0.025, tb = k * 0.2 + 0.175;
             float za = -(float)(ta - now) * SPEED, zb = -(float)(tb - now) * SPEED;
@@ -1075,12 +1121,26 @@ static void draw_game(double now, float sx, int chk) {
             u32 cc = indrop ? rainbow((float)(now * 4 + k * 0.3), 1.0f) : shade(RGB(235, 240, 255), 0.7f + 0.3f * en);
             u32 c = alpha(cc, a);
             for (int l = 0; l < NLANES; l++) {
-                float x0 = (l - 2.5f) * LW + 0.08f, x1 = x0 + LW - 0.16f;
+                float x0 = (l - NLANES * 0.5f) * LW + 0.08f, x1 = x0 + LW - 0.16f;
                 w = vseg(w, c, x0 + oa, x0 + ob, 0.03f, ya, za, yb, zb);
                 w = vseg(w, c, x1 + oa, x1 + ob, 0.03f, ya, za, yb, zb);
                 w = hseg(w, c, x0 + oa, x1 + oa, ya, za, 0.04f);
                 w = hseg(w, c, x0 + ob, x1 + ob, yb, zb, 0.04f);
+                if (now - glow_t[l] < 0.7 && ta - now > -0.25) {
+                    float tf = 1 - (float)((now - glow_t[l]) / 0.7);
+                    float df = 1 - (float)((ta - now) / 1.1);
+                    if (df > 0) {
+                        u32 gc = alpha(glow_c[l], (int)(210 * tf * df));
+                        gw = quadv(gw, gc, (P){x0 + oa, ya + 0.006f, za}, (P){x1 + oa, ya + 0.006f, za},
+                                   (P){x1 + ob, yb + 0.006f, zb}, (P){x0 + ob, yb + 0.006f, zb});
+                    }
+                }
             }
+        }
+        if (gw > gq) {
+            additive(1);
+            sceGumDrawArray(GU_TRIANGLES, fl, (int)(gw - gq), 0, gq);
+            additive(0);
         }
         sceGumDrawArray(GU_TRIANGLES, fl, (int)(w - cv), 0, cv);
     }
@@ -1091,18 +1151,18 @@ static void draw_game(double now, float sx, int chk) {
     for (int j = chk; j < nblk && blk[j].t <= now + VIS; j++)
         if (!blk[j].done && blk[j].t > now - 0.3) cntb++;
     if (cntb) {
-        V *bv = GMV(cntb * 30), *w = bv;
+        V *bv = GMV(cntb * 60), *w = bv;
         V *gv = GMV(cntb * 12), *g = gv;
         for (int j = chk; j < nblk && blk[j].t <= now + VIS; j++) {
             Blk *k = &blk[j];
             if (k->done || k->t <= now - 0.3) continue;
             float z = -(k->t - (float)now) * SPEED;
             float y = hgt(k->t);
-            u32 c = k->gray ? GRAY : PAL[k->col];
-            float bx = (k->lane - 2) * LW + coff(k->t);
-            w = cube(w, bx, y, z, 0.45f, 0.5f, 0.45f, c);
+            u32 c = k->gray ? GRAY : (k->bonus ? shade(GOLD, 0.85f + 0.3f * sinf((float)now * 10 + k->t)) : PAL[k->col]);
+            float bx = (k->lane - LC) * LW + coff(k->t);
+            w = rbox(w, bx, y, z, 0.7f, 0.5f, 0.5f, 0.16f, c);
             P ce = {bx, y + 0.3f, z + 0.5f};
-            float hs = 0.85f;
+            float hs = 1.2f;
             P c0 = {ce.x - hs, ce.y - hs, ce.z}, c1 = {ce.x + hs, ce.y - hs, ce.z}, c2 = {ce.x + hs, ce.y + hs, ce.z}, c3 = {ce.x - hs, ce.y + hs, ce.z};
             u32 in = alpha(c, 110), out = alpha(c, 0);
             g = triC(g, in, ce, out, c0, out, c1);
@@ -1110,7 +1170,7 @@ static void draw_game(double now, float sx, int chk) {
             g = triC(g, in, ce, out, c2, out, c3);
             g = triC(g, in, ce, out, c3, out, c0);
         }
-        sceGumDrawArray(GU_TRIANGLES, fl, cntb * 30, 0, bv);
+        sceGumDrawArray(GU_TRIANGLES, fl, cntb * 60, 0, bv);
         additive(1);
         sceGumDrawArray(GU_TRIANGLES, fl, cntb * 12, 0, gv);
         additive(0);
@@ -1135,8 +1195,24 @@ static void draw_game(double now, float sx, int chk) {
         }
     }
 
-    draw_ship(fl, (now < hit_until) ? hit_col : shade(ramp(inow), 1.1f), now);
+    u32 shipc = (now < od_until) ? rainbow((float)now * 6, 1.0f)
+                                 : ((now < hit_until) ? hit_col : shade(ramp(inow), 1.1f));
+    draw_ship(fl, shipc, now);
     draw_burst(fl, now);
+    if (now < magnet_until) {
+        float k2 = (float)((magnet_until - now) / MAGNET_LEN);
+        int a = (int)(110 * (k2 > 0.25f ? 1.0f : k2 * 4));
+        V *mv = GMV(24), *mw = mv;
+        P mc = {g_shx, g_shy + 0.3f, 0.3f};
+        for (int r = 0; r < 8; r++) {
+            float a0 = r * 0.7854f + (float)now * 3, a1 = a0 + 0.7854f;
+            mw = triC(mw, alpha(GOLD, a), mc, alpha(GOLD, 0), (P){mc.x + cosf(a0) * 1.8f, mc.y + sinf(a0) * 1.4f, mc.z},
+                      alpha(GOLD, 0), (P){mc.x + cosf(a1) * 1.8f, mc.y + sinf(a1) * 1.4f, mc.z});
+        }
+        additive(1);
+        sceGumDrawArray(GU_TRIANGLES, fl, 24, 0, mv);
+        additive(0);
+    }
 
     /* ---- 2D интерфейс ---- */
     float cs = 14, gx = SCR_W - GC * cs - 10, gy = SCR_H - 12;
@@ -1186,17 +1262,24 @@ static void draw_game(double now, float sx, int chk) {
 }
 
 /* ---------- игра ---------- */
-static void play(const char *path, const char *title) {
+static void reset_run(void) {
     memset(grid, 0, sizeof grid);
     memset(gh, 0, sizeof gh);
     score = combo = maxcombo = hits = grays = missed = colored_total = 0;
     flash_until = hit_until = 0;
     drop_start = drop_end = -100;
     burst_t0 = -100;
+    od_until = perfect_until = magnet_until = -100;
+    for (int i = 0; i < NLANES; i++) glow_t[i] = -100;
+    perfects = 0;
     g_bank = 0;
     next_drop = 0;
     shake = 0;
     memset(parts, 0, sizeof parts);
+}
+
+static void play(const char *path, const char *title) {
+    reset_run();
     u32 th = hash_name(title);
     int best = hs_get(th), new_best = 0;
 
@@ -1215,7 +1298,7 @@ static void play(const char *path, const char *title) {
     if (mp3_open(path) < 0) return;
     a_quit = 0; a_paused = 0; a_done = 0; a_samples = 0; a_stamp = 0;
     int started = 0, paused = 0, chk = 0, finished = 0;
-    float sx = 2.0f;
+    float sx = LC;
     double lastt = -PREROLL, now = -PREROLL;
     unsigned t0 = sceKernelGetSystemTimeLow(), tprev = t0;
 
@@ -1230,6 +1313,18 @@ static void play(const char *path, const char *title) {
             paused = !paused;
             a_paused = paused;
             if (!paused) a_stamp = sceKernelGetSystemTimeLow();
+        }
+        if (paused && (pressed & PSP_CTRL_SQUARE)) {
+            /* рестарт трека без повторного анализа */
+            audio_stop();
+            if (mp3_open(path) < 0) break;
+            reset_run();
+            for (int i = 0; i < nblk; i++) { blk[i].done = 0; if (!blk[i].gray) colored_total++; }
+            started = 0; paused = 0; finished = 0; chk = 0; new_best = 0;
+            sx = LC; lastt = -PREROLL; now = -PREROLL;
+            a_paused = 0; a_done = 0; a_stamp = 0; a_samples = 0;
+            t0 = sceKernelGetSystemTimeLow(); tprev = t0;
+            continue;
         }
         if (paused && (pressed & PSP_CTRL_CIRCLE)) break;
 
@@ -1249,6 +1344,8 @@ static void play(const char *path, const char *title) {
         if (!paused && !finished) {
             /* эффекты */
             update_parts(dt);
+            if (now < od_until)
+                spawn((sx - LC) * LW, hgt(now) + 0.3f, 0.9f, rainbow((float)now * 6, 1.0f), 1);
             shake -= dt * 2.0f;
             if (shake < 0) shake = 0;
             if (next_drop < ndrops && now >= drops[next_drop]) {
@@ -1277,24 +1374,45 @@ static void play(const char *path, const char *title) {
             /* столкновения */
             for (int j = chk; j < nblk && blk[j].t <= now + 0.06; j++) {
                 Blk *k = &blk[j];
-                if (k->done || fabs(k->t - now) > 0.06 || fabsf(sx - k->lane) > SHIP_HIT[ship_sel]) continue;
+                float rad = (now < magnet_until && !k->gray) ? 9.0f : SHIP_HIT[ship_sel];
+                if (k->done || fabs(k->t - now) > 0.06 || fabsf(sx - k->lane) > rad) continue;
                 k->done = 1;
                 if (k->gray) {
                     grays++; combo = 0;
                     score -= 50; if (score < 0) score = 0;
                     flash_until = now + 0.2;
                     shake = 0.8f;
-                    spawn((sx - 2) * LW, hgt(now) + 0.3f, 0, GRAY, 10);
+                    glow_t[k->lane] = now;
+                    glow_c[k->lane] = RGB(255, 50, 50);
+                    spawn((sx - LC) * LW, hgt(now) + 0.3f, 0, GRAY, 10);
                 } else {
                     hits++; combo++;
                     if (combo > maxcombo) maxcombo = combo;
-                    score += 100 * mult();
-                    if (mode != 2) grid_add(k->lane, k->col);
+                    {
+                        int od = now < od_until ? 2 : 1;
+                        score += 100 * mult() * od;
+                        if (fabsf(sx - k->lane) < 0.2f) {
+                            perfects++;
+                            perfect_until = now + 0.5;
+                            score += 50 * mult() * od;
+                        }
+                    }
+                    if (combo % 24 == 0) { od_until = now + OD_LEN; shake = 0.6f; }
+                    if (mode != 2 && !k->bonus) grid_add(k->lane, k->col);
                     hit_until = now + 0.15;
                     hit_col = PAL[k->col];
                     burst_t0 = now;
+                    glow_t[k->lane] = now;
+                    glow_c[k->lane] = PAL[k->col];
                     burst_col = PAL[k->col];
-                    spawn((sx - 2) * LW, hgt(now) + 0.3f, 0, PAL[k->col], 6);
+                    spawn((sx - LC) * LW, hgt(now) + 0.3f, 0, PAL[k->col], 6);
+                    if (k->bonus) {
+                        score += 500 * mult();
+                        magnet_until = now + MAGNET_LEN;
+                        shake = 0.5f;
+                        hit_col = burst_col = glow_c[k->lane] = GOLD;
+                        spawn((sx - LC) * LW, hgt(now) + 0.3f, 0, GOLD, 14);
+                    }
                 }
             }
             if (a_done && started) {
@@ -1312,10 +1430,13 @@ static void play(const char *path, const char *title) {
         txt(1, 6, 0xff00ffff, "SCORE %d", score);
         txt(1, 7, 0xff80ff80, "x%d  COMBO %d", mult(), combo);
         txt(1, 8, 0xffc0c0c0, "BEST %d [%s/%s]", best, DN[diff], MN[mode]);
+        if (now < perfect_until) txt(26, 22, 0xff00ffff, "PERFECT!");
+        if (now < magnet_until) txt(25, 10, 0xff40d7ff, "MAGNET %.1f", magnet_until - now);
+        if (now < od_until && ((int)(now * 6) & 1)) txt(20, 12, 0xff40ffff, "** OVERDRIVE x2 **");
         if (!started) txt(24, 15, 0xff00ffff, "GET READY!");
         if (paused) {
             txt(26, 14, 0xff00ffff, "PAUSED");
-            txt(20, 16, 0xffffffff, "START: resume   O: quit");
+            txt(14, 16, 0xffffffff, "START: resume   SQUARE: restart   O: quit");
         }
         if (finished) {
             int tot = colored_total ? colored_total : 1;
@@ -1323,7 +1444,7 @@ static void play(const char *path, const char *title) {
             txt(16, 12, 0xffffffff, "Score:      %d", score);
             txt(16, 13, 0xffffffff, "Collected:  %d / %d (%d%%)", hits, colored_total, hits * 100 / tot);
             txt(16, 14, 0xffffffff, "Max combo:  %d", maxcombo);
-            txt(16, 15, 0xffffffff, "Gray hits:  %d", grays);
+            txt(16, 15, 0xffffffff, "Gray: %d   Perfect: %d", grays, perfects);
             {
                 int pc = hits * 100 / tot;
                 char rk = pc >= 95 ? 'S' : pc >= 85 ? 'A' : pc >= 70 ? 'B' : pc >= 50 ? 'C' : 'D';
