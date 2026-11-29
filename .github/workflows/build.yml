@@ -1,0 +1,26 @@
+name: Build PSPSurf
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ghcr.io/pspdev/pspdev:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make
+
+      - name: Prepare package
+        run: |
+          mkdir -p dist/PSP/GAME/PSPSurf
+          cp EBOOT.PBP dist/PSP/GAME/PSPSurf/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSPSurf
+          path: dist/
