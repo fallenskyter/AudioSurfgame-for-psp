@@ -41,8 +41,7 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #define GC 5
 #define GR 7
 
-typedef unsigned int u32;
-typedef unsigned char u8;
+/* u8/u32 берутся из psptypes.h */
 typedef struct { u32 c; float x, y, z; } V;
 typedef struct { float x, y, z; } P;
 typedef struct { float t; float r; u8 col, lane, gray, done; } Blk;
@@ -155,7 +154,7 @@ static unsigned char pcmbuf[36864] __attribute__((aligned(64)));
 
 static int mp3_fill(void) {
     unsigned char *dst;
-    int towrite, srcpos;
+    SceInt32 towrite, srcpos;
     if (sceMp3GetInfoToAddStreamData(mp3h, &dst, &towrite, &srcpos) < 0) return -1;
     sceIoLseek32(mp3fd, srcpos, PSP_SEEK_SET);
     int r = sceIoRead(mp3fd, dst, towrite);
