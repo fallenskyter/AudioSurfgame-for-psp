@@ -71,6 +71,7 @@ static void setup_cb(void) {
 /* ---------- GU ---------- */
 static unsigned int __attribute__((aligned(16))) list[262144];
 static int draw_off = 0;
+static int fade_a = 0;
 
 static void gu_setup(void) {
     sceGuInit();
@@ -101,7 +102,13 @@ static void frame_begin(void) {
     sceGuClearDepth(0);
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
 }
+static void rect(float x0, float y0, float x1, float y1, u32 c);
 static void frame_gu_end(void) {
+    if (fade_a > 0) {
+        rect(0, 0, SCR_W, SCR_H, (u32)fade_a << 24);
+        fade_a -= 14;
+        if (fade_a < 0) fade_a = 0;
+    }
     sceGuFinish();
     sceGuSync(0, 0);
     pspDebugScreenSetOffset(draw_off);
@@ -159,6 +166,89 @@ static unsigned char *cmem;
 static int csize;
 static char cpath[256];
 static int mp3_pos;
+static int open_err, dbg_n, mp3_init_err;
+static const char *prog_label = "ANALYZING TRACK...";
+static unsigned prog_t0;
+static void draw_progress(const char *title, int pct);
+static void ascii_fold(const char *src, char *dst, int cap);
+static int cancel_req(void) {
+    SceCtrlData p;
+    sceCtrlPeekBufferPositive(&p, 1);
+    return (p.Buttons & PSP_CTRL_CIRCLE) != 0;
+}
+
+/* ---- WAV (16-bit PCM) ---- */
+static int wav_mode, wav_left;
+static int rd_le16(const unsigned char *p) { return p[0] | (p[1] << 8); }
+static int rd_le32(const unsigned char *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24); }
+static int wav_parse(SceUID fd, int fsize, int *rate, int *ch, int *dstart, int *dsize) {
+    unsigned char h[16];
+    sceIoLseek32(fd, 0, PSP_SEEK_SET);
+    if (sceIoRead(fd, h, 12) != 12 || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) return -1;
+    int pos = 12, fmt_ok = 0;
+    for (int guard = 0; guard < 64; guard++) {
+        sceIoLseek32(fd, pos, PSP_SEEK_SET);
+        if (sceIoRead(fd, h, 8) != 8) return -1;
+        int sz = rd_le32(h + 4);
+        if (sz < 0) return -1;
+        if (!memcmp(h, "fmt ", 4)) {
+            unsigned char f[16];
+            if (sz < 16 || sceIoRead(fd, f, 16) != 16) return -1;
+            if (rd_le16(f) != 1 || rd_le16(f + 14) != 16) return -2;
+            *ch = rd_le16(f + 2);
+            *rate = rd_le32(f + 4);
+            fmt_ok = 1;
+        } else if (!memcmp(h, "data", 4)) {
+            if (!fmt_ok) return -1;
+            *dstart = pos + 8;
+            *dsize = sz;
+            if (*dsize <= 0 || *dstart + *dsize > fsize) *dsize = fsize - *dstart;
+            return 0;
+        }
+        pos += 8 + sz + (sz & 1);
+        if (pos >= fsize) return -1;
+    }
+    return -1;
+}
+static int is_wav(const char *p) {
+    int n = (int)strlen(p);
+    return n > 4 && strcasecmp(p + n - 4, ".wav") == 0;
+}
+static int wav_open(void) {
+    static const int okr[9] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+    int rate = 0, ch = 0, ds = 0, dz = 0, good = 0;
+    if (wav_parse(mp3fd, mp3size, &rate, &ch, &ds, &dz) < 0 || ch < 1 || ch > 2) {
+        sceIoClose(mp3fd); mp3fd = -1;
+        return -4;
+    }
+    for (int i = 0; i < 9; i++) if (okr[i] == rate) good = 1;
+    if (!good) { sceIoClose(mp3fd); mp3fd = -1; return -5; }
+    sceIoLseek32(mp3fd, ds, PSP_SEEK_SET);
+    wav_mode = 1; wav_left = dz; mp3rate = rate; mp3ch = ch; mp3h = -1; mp3_pos = 0;
+    return 0;
+}
+
+/* ищем первый настоящий MP3-фрейм после тега (защита от мусора/паддинга) */
+static int find_first_frame(const unsigned char *d, int size, int start) {
+    static const int br1[16] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    static const int br2[16] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    static const int sr1[3] = {44100, 48000, 32000};
+    int lim = start + 65536;
+    if (lim > size - 8) lim = size - 8;
+    for (int i = start; i < lim; i++) {
+        if (d[i] != 0xff || (d[i + 1] & 0xe0) != 0xe0) continue;
+        int ver = (d[i + 1] >> 3) & 3, lay = (d[i + 1] >> 1) & 3, bri = d[i + 2] >> 4, sri = (d[i + 2] >> 2) & 3;
+        int pad = (d[i + 2] >> 1) & 1;
+        if (ver == 1 || lay != 1 || bri == 0 || bri == 15 || sri == 3) continue;
+        int mpeg1 = (ver == 3);
+        int br = mpeg1 ? br1[bri] : br2[bri];
+        int sr = sr1[sri] >> (ver == 2 ? 1 : (ver == 0 ? 2 : 0));
+        int fl = (mpeg1 ? 144000 : 72000) * br / sr + pad;
+        if (fl < 24) continue;
+        if (i + fl + 2 <= size && d[i + fl] == 0xff && (d[i + fl + 1] & 0xe0) == 0xe0) return i;
+    }
+    return start;
+}
 
 static int mp3_fill(void) {
     unsigned char *dst;
@@ -185,18 +275,35 @@ static int mp3_open(const char *path) {
     if (mp3fd < 0) return -1;
     mp3size = sceIoLseek32(mp3fd, 0, PSP_SEEK_END);
     sceIoLseek32(mp3fd, 0, PSP_SEEK_SET);
+    wav_mode = 0;
+    if (is_wav(path)) return wav_open();
     /* весь файл в память: никаких задержек карты памяти при игре */
     if (!(cmem && csize == mp3size && strcmp(cpath, path) == 0)) {
         free(cmem);
-        cmem = (unsigned char *)malloc(mp3size);
+        cmem = (mp3size <= 48 * 1024 * 1024) ? (unsigned char *)malloc(mp3size) : NULL;
         if (cmem) {
-            int got = 0;
+            int got = 0, rc = 0;
+            char base[64];
+            const char *bs = strrchr(path, '/');
+            ascii_fold(bs ? bs + 1 : path, base, sizeof base);
+            prog_label = "READING FILE...";
+            prog_t0 = sceKernelGetSystemTimeLow();
             while (got < mp3size) {
                 int want = mp3size - got > 262144 ? 262144 : mp3size - got;
                 int r = sceIoRead(mp3fd, cmem + got, want);
                 if (r <= 0) break;
                 got += r;
+                if ((++rc & 3) == 0) {
+                    if (cancel_req()) {
+                        free(cmem); cmem = NULL;
+                        sceIoClose(mp3fd); mp3fd = -1;
+                        prog_label = "ANALYZING TRACK...";
+                        return -9;
+                    }
+                    draw_progress(base, (int)((long long)got * 100 / mp3size));
+                }
             }
+            prog_label = "ANALYZING TRACK...";
             if (got != mp3size) { free(cmem); cmem = NULL; }
             else { csize = mp3size; strncpy(cpath, path, 255); cpath[255] = 0; }
         }
@@ -209,6 +316,7 @@ static int mp3_open(const char *path) {
     if (have && h[0] == 'I' && h[1] == 'D' && h[2] == '3')
         start = 10 + (((h[6] & 0x7f) << 21) | ((h[7] & 0x7f) << 14) | ((h[8] & 0x7f) << 7) | (h[9] & 0x7f));
     if (start >= mp3size) start = 0;
+    if (cmem) start = find_first_frame(cmem, mp3size, start);
 
     SceMp3InitArg a;
     memset(&a, 0, sizeof a);
@@ -221,7 +329,9 @@ static int mp3_open(const char *path) {
     mp3h = sceMp3ReserveMp3Handle(&a);
     if (mp3h < 0) { sceIoClose(mp3fd); mp3fd = -1; return -2; }
     mp3_fill();
-    if (sceMp3Init(mp3h) < 0) {
+    int ir = sceMp3Init(mp3h);
+    if (ir < 0) {
+        mp3_init_err = ir;
         sceMp3ReleaseMp3Handle(mp3h); mp3h = -1;
         sceIoClose(mp3fd); mp3fd = -1;
         return -3;
@@ -236,13 +346,156 @@ static void mp3_close(void) {
     if (mp3h >= 0) sceMp3ReleaseMp3Handle(mp3h);
     if (mp3fd >= 0) sceIoClose(mp3fd);
     mp3h = -1; mp3fd = -1;
+    wav_mode = 0;
 }
 /* возвращает число сэмпл-фреймов, 0 = конец */
 static int mp3_decode(short **out) {
+    if (wav_mode) {
+        static short wb[1152 * 2];
+        int bytes = 1152 * 2 * mp3ch;
+        if (bytes > wav_left) bytes = wav_left;
+        if (bytes <= 0) return 0;
+        int r = sceIoRead(mp3fd, wb, bytes);
+        if (r <= 0) return 0;
+        wav_left -= r;
+        mp3_pos += r;
+        *out = wb;
+        return r / (2 * mp3ch);
+    }
     if (sceMp3CheckStreamDataNeeded(mp3h) > 0) mp3_fill();
     int bytes = sceMp3Decode(mp3h, out);
     if (bytes <= 0) return 0;
     return bytes / (2 * mp3ch);
+}
+
+/* ---------- теги, транслит, длительность ---------- */
+static const char *CYU[32] = {"A", "B", "V", "G", "D", "E", "Zh", "Z", "I", "Y", "K", "L", "M", "N", "O", "P",
+                              "R", "S", "T", "U", "F", "Kh", "Ts", "Ch", "Sh", "Sch", "", "Y", "", "E", "Yu", "Ya"};
+static const char *CYL[32] = {"a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p",
+                              "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"};
+static void put_cp(char *dst, int *o, int cap, unsigned cp) {
+    const char *r = NULL;
+    if (cp >= 0x410 && cp <= 0x42f) r = CYU[cp - 0x410];
+    else if (cp >= 0x430 && cp <= 0x44f) r = CYL[cp - 0x430];
+    else if (cp == 0x401) r = "Yo";
+    else if (cp == 0x451) r = "yo";
+    if (r) { while (*r && *o < cap - 1) dst[(*o)++] = *r++; }
+    else if (*o < cap - 1) dst[(*o)++] = (cp >= 32 && cp < 127) ? (char)cp : '?';
+}
+static void ascii_fold(const char *src, char *dst, int cap) {
+    int o = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && o < cap - 4) {
+        unsigned cp;
+        if (*p < 0x80) cp = *p++;
+        else if ((*p & 0xe0) == 0xc0 && p[1]) { cp = ((p[0] & 0x1f) << 6) | (p[1] & 0x3f); p += 2; }
+        else if ((*p & 0xf0) == 0xe0 && p[1] && p[2]) { cp = ((p[0] & 0x0f) << 12) | ((p[1] & 0x3f) << 6) | (p[2] & 0x3f); p += 3; }
+        else { cp = '?'; p++; while (*p && (*p & 0xc0) == 0x80) p++; }
+        put_cp(dst, &o, cap, cp);
+    }
+    dst[o] = 0;
+}
+static void id3_text(const unsigned char *d, int n, char *out, int cap) {
+    int o = 0;
+    out[0] = 0;
+    if (n < 2) return;
+    int enc = d[0];
+    const unsigned char *p = d + 1;
+    n--;
+    if (enc == 0) { /* latin1, чаще всего на деле cp1251 */
+        for (int i = 0; i < n && p[i] && o < cap - 4; i++) {
+            unsigned b = p[i];
+            unsigned cp = b == 0xA8 ? 0x401 : (b == 0xB8 ? 0x451 : (b >= 0xC0 ? 0x410 + (b - 0xC0) : b));
+            put_cp(out, &o, cap, cp);
+        }
+    } else if (enc == 1 || enc == 2) {
+        int le = 1, i = 0;
+        if (enc == 1 && n >= 2) {
+            if (p[0] == 0xFE && p[1] == 0xFF) { le = 0; i = 2; }
+            else if (p[0] == 0xFF && p[1] == 0xFE) { le = 1; i = 2; }
+        } else if (enc == 2) le = 0;
+        for (; i + 1 < n && o < cap - 4; i += 2) {
+            unsigned cp = le ? (p[i] | (p[i + 1] << 8)) : ((p[i] << 8) | p[i + 1]);
+            if (!cp) break;
+            put_cp(out, &o, cap, cp);
+        }
+    } else {
+        char tmp[256];
+        int m = n > 255 ? 255 : n;
+        memcpy(tmp, p, m);
+        tmp[m] = 0;
+        ascii_fold(tmp, out, cap);
+        return;
+    }
+    out[o] = 0;
+}
+static void read_tags(const char *path, char *title, int tcap, char *artist, int acap) {
+    title[0] = artist[0] = 0;
+    if (is_wav(path)) return;
+    SceUID f = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (f < 0) return;
+    unsigned char h[10];
+    if (sceIoRead(f, h, 10) == 10 && !memcmp(h, "ID3", 3) && (h[3] == 3 || h[3] == 4)) {
+        int tagend = 10 + (((h[6] & 0x7f) << 21) | ((h[7] & 0x7f) << 14) | ((h[8] & 0x7f) << 7) | (h[9] & 0x7f));
+        int pos = 10;
+        while (pos + 10 < tagend) {
+            unsigned char fh[10];
+            sceIoLseek32(f, pos, PSP_SEEK_SET);
+            if (sceIoRead(f, fh, 10) != 10 || fh[0] == 0) break;
+            int sz = (h[3] == 4) ? (((fh[4] & 0x7f) << 21) | ((fh[5] & 0x7f) << 14) | ((fh[6] & 0x7f) << 7) | (fh[7] & 0x7f))
+                                 : ((fh[4] << 24) | (fh[5] << 16) | (fh[6] << 8) | fh[7]);
+            if (sz <= 0 || pos + 10 + sz > tagend) break;
+            int is_t = !memcmp(fh, "TIT2", 4), is_a = !memcmp(fh, "TPE1", 4);
+            if (is_t || is_a) {
+                unsigned char buf[256];
+                int n = sz > 255 ? 255 : sz;
+                if (sceIoRead(f, buf, n) == n) id3_text(buf, n, is_t ? title : artist, is_t ? tcap : acap);
+            }
+            pos += 10 + sz;
+            if (title[0] && artist[0]) break;
+        }
+    }
+    sceIoClose(f);
+}
+/* длительность в секундах без полного открытия (или -1) */
+static int track_duration(const char *path) {
+    SceUID f = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (f < 0) return -1;
+    int size = sceIoLseek32(f, 0, PSP_SEEK_END), dur = -1;
+    if (is_wav(path)) {
+        int rate = 0, ch = 0, ds = 0, dz = 0;
+        if (wav_parse(f, size, &rate, &ch, &ds, &dz) == 0 && rate > 0 && ch > 0) dur = dz / (rate * ch * 2);
+        sceIoClose(f);
+        return dur;
+    }
+    static unsigned char b[2048];
+    sceIoLseek32(f, 0, PSP_SEEK_SET);
+    int r = sceIoRead(f, b, 10), start = 0;
+    if (r == 10 && b[0] == 'I' && b[1] == 'D' && b[2] == '3')
+        start = 10 + (((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f));
+    sceIoLseek32(f, start, PSP_SEEK_SET);
+    r = sceIoRead(f, b, sizeof b);
+    static const int br1[16] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    static const int br2[16] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    static const int sr1[3] = {44100, 48000, 32000};
+    for (int i = 0; i + 12 < r; i++) {
+        if (b[i] != 0xff || (b[i + 1] & 0xe0) != 0xe0) continue;
+        int ver = (b[i + 1] >> 3) & 3, lay = (b[i + 1] >> 1) & 3, bri = b[i + 2] >> 4, sri = (b[i + 2] >> 2) & 3;
+        if (ver == 1 || lay != 1 || bri == 0 || bri == 15 || sri == 3) continue;
+        int mpeg1 = (ver == 3);
+        int br = mpeg1 ? br1[bri] : br2[bri];
+        int sr = sr1[sri] >> (ver == 2 ? 1 : (ver == 0 ? 2 : 0));
+        int mono = ((b[i + 3] >> 6) == 3);
+        int spf = mpeg1 ? 1152 : 576;
+        int off = i + 4 + (mpeg1 ? (mono ? 17 : 32) : (mono ? 9 : 17));
+        if (off + 12 <= r && (!memcmp(b + off, "Xing", 4) || !memcmp(b + off, "Info", 4)) && (b[off + 7] & 1)) {
+            unsigned frames = ((unsigned)b[off + 8] << 24) | (b[off + 9] << 16) | (b[off + 10] << 8) | b[off + 11];
+            dur = (int)((double)frames * spf / sr);
+        } else if (br > 0) dur = (int)((double)(size - start) * 8 / (br * 1000.0));
+        break;
+    }
+    sceIoClose(f);
+    return dur;
 }
 
 /* ---------- данные трека ---------- */
@@ -267,6 +520,8 @@ static const float SHIP_HIT[3] = {0.65f, 0.5f, 0.8f};
 static float *bandA;      /* 8 полос эквалайзера на окно */
 static int theme;         /* фон конкретной песни */
 static float theme_h, curve_ph1, curve_ph2;
+static int song_bpm, song_int;
+static int volume = 100, opt_bg = 1, opt_flash = 1;
 
 static unsigned rs;
 static unsigned rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 16; }
@@ -296,9 +551,11 @@ static void draw_progress(const char *title, int pct) {
     bg(0xff3a1a0a, 0xff601830);
     rect(100, 150, 100 + 280 * pct / 100.0f, 162, RGB(80, 230, 80));
     frame_gu_end();
-    txt(22, 10, 0xff00ffff, "ANALYZING TRACK...");
+    txt((60 - (int)strlen(prog_label)) / 2, 10, 0xff00ffff, "%s", prog_label);
     txt(5, 13, 0xffffffff, "%.50s", title);
     txt(27, 20, 0xffffffff, "%d%%", pct);
+    txt(24, 23, 0xffc0c0c0, "%d s elapsed", (int)((sceKernelGetSystemTimeLow() - prog_t0) / 1000000));
+    txt(23, 26, 0xff80ff80, "[O] cancel");
     frame_swap();
 }
 
@@ -331,14 +588,67 @@ static int pick(const float *f, const float *fl, const float *fh, float ml, floa
     return nblk;
 }
 
+#define ANA_MAGIC 0x31415341u
+static char cache_dir[256] = "ms0:/PSP/GAME/PSPSurf/cache";
+static void ana_key(const char *path, char *out) {
+    unsigned h = 5381;
+    for (const char *c = path; *c; c++) h = h * 33 + (unsigned char)*c;
+    unsigned size = 0;
+    SceUID f = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (f >= 0) { size = (unsigned)sceIoLseek32(f, 0, PSP_SEEK_END); sceIoClose(f); }
+    snprintf(out, 24, "%08x%08x", h, size);
+}
+static int ana_load(const char *key, float **pe, float **pl, float **ph, float **pb, int *pn, int *prate) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/%s.psa", cache_dir, key);
+    SceUID f = sceIoOpen(p, PSP_O_RDONLY, 0777);
+    if (f < 0) return 0;
+    unsigned hd[4];
+    if (sceIoRead(f, hd, 16) != 16 || hd[0] != ANA_MAGIC) { sceIoClose(f); return 0; }
+    int n = (int)hd[1], rate = (int)hd[2];
+    if (n < 128 || n > 400000 || rate < 8000) { sceIoClose(f); return 0; }
+    float *e = malloc(n * 4), *l = malloc(n * 4), *h = malloc(n * 4), *b = malloc(n * 8 * 4);
+    int ok = e && l && h && b;
+    if (ok) ok = sceIoRead(f, e, n * 4) == n * 4 && sceIoRead(f, l, n * 4) == n * 4 &&
+                 sceIoRead(f, h, n * 4) == n * 4 && sceIoRead(f, b, n * 32) == n * 32;
+    sceIoClose(f);
+    if (!ok) { free(e); free(l); free(h); free(b); return 0; }
+    *pe = e; *pl = l; *ph = h; *pb = b; *pn = n; *prate = rate;
+    return 1;
+}
+static void ana_save(const char *key, const float *e, const float *l, const float *h, const float *b, int n, int rate) {
+    char p[300];
+    sceIoMkdir(cache_dir, 0777);
+    snprintf(p, sizeof p, "%s/%s.psa", cache_dir, key);
+    SceUID f = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (f < 0) return;
+    unsigned hd[4] = {ANA_MAGIC, (unsigned)n, (unsigned)rate, 0};
+    sceIoWrite(f, hd, 16);
+    sceIoWrite(f, e, n * 4);
+    sceIoWrite(f, l, n * 4);
+    sceIoWrite(f, h, n * 4);
+    sceIoWrite(f, b, n * 32);
+    sceIoClose(f);
+}
+
 static int load_track(const char *path, const char *title) {
-    if (mp3_open(path) < 0) return -1;
+    char ckey[24];
+    float *ce = NULL, *cl = NULL, *chh = NULL, *cbn = NULL;
+    int cn = 0, crate = 0, cancelled = 0;
+    prog_t0 = sceKernelGetSystemTimeLow();
+    prog_label = "ANALYZING TRACK...";
+    ana_key(path, ckey);
+    int cached = ana_load(ckey, &ce, &cl, &chh, &cbn, &cn, &crate);
+    if (!cached) {
+        int orr = mp3_open(path);
+        if (orr < 0) { open_err = orr; return orr == -9 ? -9 : -1; }
+    }
     int cap = 8192, n = 0;
     float *e = malloc(cap * 4), *l = malloc(cap * 4), *h = malloc(cap * 4);
     double aE = 0, aL = 0, aH = 0;
     int cnt = 0, lastpct = -1, calls = 0;
     float lp = 0, prev = 0;
-    arate = mp3rate;
+    arate = cached ? crate : mp3rate;
     float *bn = malloc(cap * 8 * 4);
     float bk[7], blp[7] = {0}, bacc[8] = {0}, dsum = 0;
     {
@@ -346,7 +656,7 @@ static int load_track(const char *path, const char *title) {
         for (int b = 0; b < 7; b++) bk[b] = 1.0f - expf(-6.2832f * fcs[b] / (arate / 4.0f));
     }
     draw_progress(title, 0);
-    for (;;) {
+    for (; !cached;) {
         short *p;
         int fr = mp3_decode(&p);
         if (fr <= 0) break;
@@ -383,10 +693,19 @@ static int load_track(const char *path, const char *title) {
         if ((++calls & 31) == 0 && mp3size > 0) {
             int pct = (int)((long long)mp3_pos * 100 / mp3size);
             if (pct > 99) pct = 99;
-            if (pct != lastpct) { lastpct = pct; draw_progress(title, pct); }
+            if (pct >= lastpct + 2) { lastpct = pct; draw_progress(title, pct); }
+            if (cancel_req()) { cancelled = 1; break; }
         }
     }
-    mp3_close();
+    if (cached) {
+        free(e); free(l); free(h); free(bn);
+        e = ce; l = cl; h = chh; bn = cbn; n = cn;
+    } else {
+        mp3_close();
+        if (cancelled) { free(e); free(l); free(h); free(bn); return -9; }
+        if (n >= 128) ana_save(ckey, e, l, h, bn, n, arate);
+    }
+    dbg_n = n;
     if (n < 128) { free(e); free(l); free(h); free(bn); return -2; }
     nwin = n;
     duration = (double)n * WIN / arate;
@@ -475,8 +794,39 @@ static int load_track(const char *path, const char *title) {
         if (c >= duration * dens[diff] || mult < 0.45f) break;
         mult -= 0.15f;
     }
+    /* BPM: автокорреляция onset-функции */
+    {
+        double dt = (double)WIN / arate;
+        int lmin = (int)(60.0 / (180.0 * dt)), lmax = (int)(60.0 / (70.0 * dt)) + 1;
+        static double sc[260];
+        if (lmin < 2) lmin = 2;
+        if (lmax > 250) lmax = 250;
+        double bestv = -1, bl = 0;
+        for (int lag = lmin; lag <= lmax && lag < n / 2; lag++) {
+            double a = 0;
+            for (int i = 0; i + lag < n; i++) a += f[i] * f[i + lag];
+            a /= (n - lag);
+            sc[lag] = a;
+            if (a > bestv) { bestv = a; bl = lag; }
+        }
+        double lagf = bl;
+        int L = (int)bl;
+        if (L > lmin && L < lmax) {
+            double y0 = sc[L - 1], y1 = sc[L], y2 = sc[L + 1], den = y0 - 2 * y1 + y2;
+            if (den != 0) lagf = L + 0.5 * (y0 - y2) / den;
+        }
+        song_bpm = lagf > 0 ? (int)(60.0 / (lagf * dt) + 0.5) : 0;
+    }
     free(l); free(h); free(fl); free(fh); free(f);
     if (nblk < 8) return -3;
+    {
+        double ai = 0;
+        for (int i = 0; i < nwin; i++) ai += intA[i];
+        ai /= nwin;
+        double rr2 = nblk / duration / 4.0;
+        if (rr2 > 1) rr2 = 1;
+        song_int = (int)(100 * (0.5 * ai + 0.5 * rr2));
+    }
 
     /* цвета по квантилям (равномерно по 5 цветам) */
     float *sr = malloc(nblk * 4);
@@ -549,6 +899,40 @@ static int decoder_thread(SceSize args, void *argp) {
     return 0;
 }
 
+static volatile float live_band[8];
+static void live_analyze(const short *o, int n) {
+    static float lp[7], avg[8] = {0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.02f};
+    float k[7], acc[8] = {0}, dsum = 0;
+    static const float fcs[7] = {50, 110, 230, 450, 900, 1800, 3600};
+    int cnt = 0;
+    for (int b = 0; b < 7; b++) k[b] = 1.0f - expf(-6.2832f * fcs[b] / (mp3rate / 4.0f));
+    for (int i = 0; i < n; i++) {
+        dsum += (o[2 * i] + o[2 * i + 1]) * (0.5f / 32768.f);
+        if ((i & 3) == 3) {
+            float x = dsum * 0.25f, pl = 0;
+            dsum = 0;
+            cnt++;
+            for (int b = 0; b < 7; b++) {
+                lp[b] += k[b] * (x - lp[b]);
+                float d = lp[b] - pl;
+                acc[b] += d * d;
+                pl = lp[b];
+            }
+            float d = x - pl;
+            acc[7] += d * d;
+        }
+    }
+    if (!cnt) return;
+    for (int b = 0; b < 8; b++) {
+        float rms = sqrtf(acc[b] / cnt);
+        avg[b] = avg[b] * 0.98f + rms * 0.02f;
+        float v = rms / (avg[b] * 2.2f + 1e-6f);
+        if (v > 1) v = 1;
+        float cur = live_band[b];
+        live_band[b] = v > cur ? v : cur * 0.85f;
+    }
+}
+
 static int output_thread(SceSize args, void *argp) {
     static short out[OUTN * 2] __attribute__((aligned(64)));
     unsigned tot = 0;
@@ -571,9 +955,10 @@ static int output_thread(SceSize args, void *argp) {
             out[2 * i] = ring[ix];
             out[2 * i + 1] = ring[ix + 1];
         }
+        live_analyze(out, n);
         r_r = rr + n;
         unsigned before = tot;
-        sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, out);
+        sceAudioSRCOutputBlocking(volume * PSP_AUDIO_VOLUME_MAX / 100, out);
         tot += n;
         a_samples = before; /* позиция начала только что запущенного блока */
         a_stamp = sceKernelGetSystemTimeLow();
@@ -587,7 +972,7 @@ static int output_thread(SceSize args, void *argp) {
 static void audio_start(void) {
     if (!ring) ring = (short *)malloc(RING * 2 * sizeof(short));
     r_w = r_r = 0;
-    d_done = 0; a_done = 0; a_quit = 0; a_samples = 0; a_first = 0;
+    d_done = 0; a_done = 0; a_quit = 0; a_samples = 0; a_first = 0; a_paused = 0;
     d_thid = sceKernelCreateThread("dec", decoder_thread, 0x14, 0x10000, PSP_THREAD_ATTR_USER, NULL);
     if (d_thid >= 0) sceKernelStartThread(d_thid, 0, NULL);
     a_thid = sceKernelCreateThread("aout", output_thread, 0x10, 0x10000, PSP_THREAD_ATTR_USER, NULL);
@@ -625,6 +1010,12 @@ static double od_until = -100, perfect_until = -100;
 static int perfects;
 static double magnet_until = -100;
 #define MAGNET_LEN 4.0
+static float hist_t[128], hist_x[128];
+static int hist_n;
+static int pop_v[4];
+static double pop_t[4];
+static u32 pop_c[4];
+static int pop_i;
 static double glow_t[NLANES];
 static u32 glow_c[NLANES];
 typedef struct { float x, y, z, vx, vy, vz, life; u32 c; } Part;
@@ -671,6 +1062,58 @@ static int hs_get(u32 h) {
     sceIoClose(f);
     return r;
 }
+typedef struct { u32 h; int score, combo; unsigned char rank, acc, pad[2]; } TE;
+#define TOPMAX 1024
+static char top_path[256] = "ms0:/PSP/GAME/PSPSurf/top10.bin";
+static TE top_all[TOPMAX];
+static int top_n;
+static void top_load(void) {
+    top_n = 0;
+    SceUID f = sceIoOpen(top_path, PSP_O_RDONLY, 0777);
+    if (f < 0) return;
+    while (top_n < TOPMAX && sceIoRead(f, &top_all[top_n], sizeof(TE)) == (int)sizeof(TE)) top_n++;
+    sceIoClose(f);
+}
+/* записи для ключа h, по убыванию очков; возвращает число (до 10) */
+static int top_get(u32 h, TE *out) {
+    top_load();
+    int n = 0;
+    for (int i = 0; i < top_n && n < 10; i++) if (top_all[i].h == h) out[n++] = top_all[i];
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++)
+            if (out[j].score > out[i].score) { TE t = out[i]; out[i] = out[j]; out[j] = t; }
+    return n;
+}
+/* добавляет результат, возвращает место (1..10) или 0, если не попал в топ */
+static int top_add(u32 h, int score, int combo, char rk, int acc) {
+    top_load();
+    if (top_n >= TOPMAX) { memmove(&top_all[0], &top_all[1], (TOPMAX - 1) * sizeof(TE)); top_n--; }
+    TE e;
+    memset(&e, 0, sizeof e);
+    e.h = h; e.score = score; e.combo = combo; e.rank = (unsigned char)rk; e.acc = (unsigned char)(acc > 100 ? 100 : acc);
+    top_all[top_n++] = e;
+    int cnt = 0;
+    for (int i = 0; i < top_n; i++) if (top_all[i].h == h) cnt++;
+    int dropped_self = 0;
+    while (cnt > 10) {
+        int lo = -1;
+        for (int i = 0; i < top_n; i++)
+            if (top_all[i].h == h && (lo < 0 || top_all[i].score < top_all[lo].score)) lo = i;
+        if (lo == top_n - 1) dropped_self = 1;
+        memmove(&top_all[lo], &top_all[lo + 1], (top_n - lo - 1) * sizeof(TE));
+        top_n--;
+        cnt--;
+    }
+    int place = 0;
+    if (!dropped_self) {
+        place = 1;
+        for (int i = 0; i < top_n - 1; i++) if (top_all[i].h == h && top_all[i].score >= score) place++;
+    }
+    SceUID f = sceIoOpen(top_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (f >= 0) { sceIoWrite(f, top_all, top_n * sizeof(TE)); sceIoClose(f); }
+    return place;
+}
+
 static void hs_set(u32 h, int score) {
     static HS arr[512];
     int n = 0;
@@ -1002,11 +1445,20 @@ static void draw_theme(double now, int indrop) {
     }
 }
 
+static void glass(float x0, float y0, float x1, float y1, u32 acc) {
+    rect(x0, y0, x1, y1, 0x8c2a1408);
+    rect(x0, y0, x1, y0 + 1, alpha(0xffffff, 0x50));
+    rect(x0, y1 - 1, x1, y1, alpha(acc, 0xa0));
+    rect(x0, y0, x0 + 1, y1, alpha(acc, 0x60));
+    rect(x1 - 1, y0, x1, y1, alpha(acc, 0x60));
+}
+
 static void draw_game(double now, float sx, int chk) {
     const int fl = GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D;
     int indrop = (now >= drop_start && now < drop_end);
     float en = idx_f(envN, now);
     float inow = idx_f(intA, now);
+    float hi = band_f(7, now), bass = band_f(0, now);
     float odk = 0;
     if (now < od_until) {
         float a = (float)(now - (od_until - OD_LEN)) * 3, b2 = (float)(od_until - now) * 3;
@@ -1022,7 +1474,7 @@ static void draw_game(double now, float sx, int chk) {
     float shx = g_shx;
 
     u32 bt, bb;
-    if (indrop) {
+    if (indrop && opt_flash) {
         int kk = (int)(now * 8);
         bt = shade(PAL[kk % 5], 0.35f);
         bb = shade(PAL[(kk + 2) % 5], 0.2f);
@@ -1033,17 +1485,17 @@ static void draw_game(double now, float sx, int chk) {
     bg(bt, bb);
     for (int i = 0; i < 60; i++) {
         float x = (float)((i * 7919) % 480), y = (float)((i * 104729) % 140);
-        int a = 80 + (int)(100 * (0.5f + 0.5f * sinf((float)now * 2 + i)));
+        int a = 60 + (int)(90 * (0.5f + 0.5f * sinf((float)now * 2 + i))) + (int)(100 * hi);
         rect(x, y, x + 2, y + 2, alpha(RGB(255, 255, 255), a));
     }
-    draw_theme(now, indrop);
+    if (opt_bg) draw_theme(now, indrop);
 
     sceGumMatrixMode(GU_PROJECTION);
     sceGumLoadIdentity();
-    sceGumPerspective(60.0f + 8.0f * odk, (float)SCR_W / SCR_H, 0.5f, 90.0f);
+    sceGumPerspective(60.0f + 8.0f * odk + 4.0f * bass + 5.0f * inow, (float)SCR_W / SCR_H, 0.5f, 90.0f);
     sceGumMatrixMode(GU_VIEW);
     sceGumLoadIdentity();
-    ScePspFVector3 eye = {shx * 0.5f + sinf((float)now * 70) * 0.08f * shake, hgt(now) + 2.4f + cosf((float)now * 83) * 0.06f * shake, 4.5f};
+    ScePspFVector3 eye = {shx * 0.5f + sinf((float)now * 70) * 0.08f * shake, hgt(now) + 2.4f + bass * 0.07f + cosf((float)now * 83) * 0.06f * shake, 4.5f};
     ScePspFVector3 ctr = {shx * 0.4f + coff(now + 12.0 / SPEED) * 0.7f, hgt(now + 12.0 / SPEED) + 0.2f, -12.0f};
     float roll = -g_s0 * 0.02f;
     if (roll > 0.3f) roll = 0.3f;
@@ -1080,7 +1532,7 @@ static void draw_game(double now, float sx, int chk) {
         float z = -(float)(t - now) * SPEED, y = hgt(t), ox = coff(t);
         float I = idx_f(intA, t), eb = idx_f(envN, t);
         u32 rc = (indrop || now < od_until) ? rainbow((float)(now * 3 + t * 0.8), 1.0f) : ramp(I);
-        rc = shade(rc, 0.65f + 0.5f * eb);
+        rc = shade(rc, 0.55f + 0.4f * eb + 0.5f * bass);
         u32 rcb = shade(rc, 1.4f);
         u32 fc = alpha(RGB(3, 3, 9), 0xf0);
         fv[2 * i] = (V){fc, -hw + ox, y, z};
@@ -1198,6 +1650,44 @@ static void draw_game(double now, float sx, int chk) {
     u32 shipc = (now < od_until) ? rainbow((float)now * 6, 1.0f)
                                  : ((now < hit_until) ? hit_col : shade(ramp(inow), 1.1f));
     draw_ship(fl, shipc, now);
+    {
+        const int TN = 14;
+        const ShipDef *sd = &SHIPS[ship_sel];
+        V *t1 = GMV(TN * 2), *t2 = GMV(TN * 2);
+        for (int i = 0; i < TN; i++) {
+            float tau = i * 0.018f, hx = sx;
+            for (int j = hist_n - 1; j >= 0 && j > hist_n - 120; j--)
+                if (hist_t[j & 127] <= now - tau) { hx = hist_x[j & 127]; break; }
+            float bxp = (hx - LC) * LW + coff(now - tau), z = sd->tz + tau * SPEED, y = hgt(now - tau) + 0.3f;
+            u32 c0 = alpha(shipc, 200 - i * 14);
+            t1[2 * i] = (V){c0, bxp - sd->ex - 0.05f, y, z};
+            t1[2 * i + 1] = (V){c0, bxp - sd->ex + 0.05f, y, z};
+            t2[2 * i] = (V){c0, bxp + sd->ex - 0.05f, y, z};
+            t2[2 * i + 1] = (V){c0, bxp + sd->ex + 0.05f, y, z};
+        }
+        additive(1);
+        sceGumDrawArray(GU_TRIANGLE_STRIP, fl, TN * 2, 0, t1);
+        sceGumDrawArray(GU_TRIANGLE_STRIP, fl, TN * 2, 0, t2);
+        additive(0);
+    }
+    /* линии скорости */
+    {
+        float spd = inow * 0.7f + odk * 0.5f + (indrop ? 0.3f : 0.0f);
+        if (spd > 0.3f) {
+            V *sl2 = GMV(48), *q = sl2;
+            for (int i = 0; i < 24; i++) {
+                float ang = i * 0.2618f + 0.1f * (i % 3);
+                float ph = fmodf((float)(now * 2.5 + i * 0.37), 1.0f);
+                float r0 = 60 + ph * 260, r1 = r0 + 25 + 60 * spd;
+                u32 c = alpha(0xffffff, (int)(120 * spd * (1 - ph)));
+                q[0] = (V){c, 240 + cosf(ang) * r0 * 1.5f, 136 + sinf(ang) * r0 * 0.9f, 0};
+                q[1] = (V){c, 240 + cosf(ang) * r1 * 1.5f, 136 + sinf(ang) * r1 * 0.9f, 0};
+                q += 2;
+            }
+            sceGuDisable(GU_DEPTH_TEST);
+            sceGuDrawArray(GU_LINES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 48, 0, sl2);
+        }
+    }
     draw_burst(fl, now);
     if (now < magnet_until) {
         float k2 = (float)((magnet_until - now) / MAGNET_LEN);
@@ -1222,32 +1712,38 @@ static void draw_game(double now, float sx, int chk) {
             for (int r = 0; r < gh[c]; r++)
                 rect(gx + c * cs + 1, gy - (r + 1) * cs + 1, gx + (c + 1) * cs - 1, gy - r * cs - 1, PAL[grid[c][r]]);
     }
-    rect(4, 4, 168, 38, 0x90000000);
-    rect(4, 38, 236, 76, 0x90000000);
     {
-        const int NG = 76;
+        const int F2 = GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D;
+        u32 ac = ramp(inow);
+        glass(4, 4, 140, 38, ac);
+        glass(150, 4, 330, 38, ac);
+        glass(336, 4, 476, 38, ac);
+        const int NG = 78;
+        float prog = (float)(now > 0 ? now / duration : 0);
+        if (prog > 1) prog = 1;
+        int pos = (int)(77 * prog);
         V *gv2 = (V *)sceGuGetMemory(NG * sizeof(V));
-        int pos = (int)(75 * (now > 0 ? now / duration : 0));
-        if (pos > 75) pos = 75;
         for (int i = 0; i < NG; i++) {
-            double tt = duration * i / 75.0;
-            gv2[i] = (V){0xa0ffffff, 8.0f + i * 2.0f, 34 - idx_f(intA, tt) * 24, 0};
+            double tt = duration * i / 77.0;
+            gv2[i] = (V){0xa0ffffff, 112.0f + i * 4.0f, 252 - idx_f(intA, tt) * 16, 0};
         }
-        sceGuDrawArray(GU_LINE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, NG, 0, gv2);
+        sceGuDrawArray(GU_LINE_STRIP, F2, NG, 0, gv2);
         if (pos >= 1) {
             V *g3 = (V *)sceGuGetMemory((pos + 1) * sizeof(V));
-            for (int i = 0; i <= pos; i++) { g3[i] = gv2[i]; g3[i].c = ramp(idx_f(intA, duration * i / 75.0)); }
-            sceGuDrawArray(GU_LINE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, pos + 1, 0, g3);
+            for (int i = 0; i <= pos; i++) { g3[i] = gv2[i]; g3[i].c = ramp(idx_f(intA, duration * i / 77.0)); }
+            sceGuDrawArray(GU_LINE_STRIP, F2, pos + 1, 0, g3);
         }
-        rect(8.0f + pos * 2.0f, 5, 10.0f + pos * 2.0f, 37, ramp(inow));
+        rect(112, 256, 420, 259, 0x70ffffff);
+        rect(112, 256, 112 + 308 * prog, 259, ac);
+        rect(110 + 308 * prog, 250, 114 + 308 * prog, 262, ac);
     }
     rect(0, 0, SCR_W, SCR_H, ((u32)(en * en * 22) << 24) | 0x00ffffffu);
-    if (next_drop < ndrops) {
+    if (opt_flash && next_drop < ndrops) {
         double tb = drops[next_drop];
         if (now > tb - 1.0 && now < tb)
             rect(0, 0, SCR_W, SCR_H, ((u32)((now - (tb - 1.0)) * 110) << 24) | 0x00ffffffu);
     }
-    if (indrop) {
+    if (indrop && opt_flash) {
         double el2 = now - drop_start;
         if (el2 < 0.3) rect(0, 0, SCR_W, SCR_H, ((u32)((1.0 - el2 / 0.3) * 255) << 24) | 0x00ffffffu);
         double ph = now * 8;
@@ -1262,6 +1758,226 @@ static void draw_game(double now, float sx, int chk) {
 }
 
 /* ---------- игра ---------- */
+/* ---------- настройки (сохраняются на карту) ---------- */
+typedef struct {
+    u32 magic;
+    int sync_ms, ship, mode, diff, volume, bg, flash;
+    char last_path[256], last_name[64];
+} Cfg;
+#define CFG_MAGIC 0x50535347u
+static char cfg_path[256] = "ms0:/PSP/GAME/PSPSurf/settings.bin";
+static char last_path[256], last_name[64];
+static void cfg_save(void) {
+    Cfg c;
+    memset(&c, 0, sizeof c);
+    c.magic = CFG_MAGIC; c.sync_ms = sync_ms; c.ship = ship_sel; c.mode = mode; c.diff = diff;
+    c.volume = volume; c.bg = opt_bg; c.flash = opt_flash;
+    strncpy(c.last_path, last_path, 255);
+    strncpy(c.last_name, last_name, 63);
+    SceUID f = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (f >= 0) { sceIoWrite(f, &c, sizeof c); sceIoClose(f); }
+}
+static void cfg_load(void) {
+    static Cfg c;
+    SceUID f = sceIoOpen(cfg_path, PSP_O_RDONLY, 0777);
+    if (f < 0) return;
+    int r = sceIoRead(f, &c, sizeof c);
+    sceIoClose(f);
+    if (r != (int)sizeof c || c.magic != CFG_MAGIC) return;
+    sync_ms = c.sync_ms < -300 ? -300 : (c.sync_ms > 300 ? 300 : c.sync_ms);
+    ship_sel = (c.ship >= 0 && c.ship < 3) ? c.ship : 0;
+    mode = (c.mode >= 0 && c.mode < 3) ? c.mode : 0;
+    diff = (c.diff >= 0 && c.diff < 3) ? c.diff : 1;
+    volume = (c.volume >= 0 && c.volume <= 100) ? c.volume : 100;
+    opt_bg = c.bg ? 1 : 0;
+    opt_flash = c.flash ? 1 : 0;
+    c.last_path[255] = 0; c.last_name[63] = 0;
+    strcpy(last_path, c.last_path);
+    strcpy(last_name, c.last_name);
+}
+
+/* ---------- общие элементы интерфейса ---------- */
+static void txtc(int cxc, int row, u32 col, const char *fmt, ...) {
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    int x = cxc - (int)strlen(b) / 2;
+    if (x < 0) x = 0;
+    pspDebugScreenSetXY(x, row);
+    pspDebugScreenSetTextColor(col);
+    pspDebugScreenPuts(b);
+}
+
+static void menu_bg(void) {
+    float t = (float)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6f;
+    float ph = fmodf(t * 0.5f, 1.0f);
+    V *v = (V *)sceGuGetMemory(60 * sizeof(V)), *w = v;
+    for (int k = 0; k < 12; k++) {
+        float u = (k + ph) / 12.0f, y = 150 + u * u * 122;
+        u32 c = alpha(RGB(40, 200, 255), 40 + (int)(u * 90));
+        *w++ = (V){c, 0, y, 0};
+        *w++ = (V){c, SCR_W, y, 0};
+    }
+    for (int j = -8; j <= 8; j++) {
+        u32 c = alpha(RGB(255, 60, 200), 70);
+        *w++ = (V){c, 240.0f + j * 4, 150, 0};
+        *w++ = (V){c, 240.0f + j * 90, SCR_H, 0};
+    }
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDrawArray(GU_LINES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, (int)(w - v), 0, v);
+}
+
+static void btn(float x0, float y0, float x1, float y1, int sel, u32 acc) {
+    if (sel) {
+        rect(x0, y0, x1, y1, 0xb0703010);
+        rect(x0, y0, x1, y0 + 2, alpha(acc, 0xff));
+        rect(x0, y1 - 2, x1, y1, alpha(acc, 0xff));
+        rect(x0, y0, x0 + 4, y1, alpha(acc, 0xff));
+    } else glass(x0, y0, x1, y1, RGB(120, 80, 255));
+}
+
+static int prev_on;
+static char prev_path[256], prev_name[64];
+
+/* кольцевая визуализация, реагирует на играющую музыку (превью) */
+static void draw_viz(float cx, float cy, double t) {
+    float b[8];
+    for (int i = 0; i < 8; i++) b[i] = prev_on ? live_band[i] : 0.25f + 0.15f * sinf((float)t * 1.7f + i);
+    const int NB = 32;
+    V *v = GMV(NB * 6 + 24), *w = v;
+    for (int i = 0; i < NB; i++) {
+        float val = bvf(b, i < NB / 2 ? i : NB - 1 - i, NB / 2);
+        float a0 = i * 6.2832f / NB + (float)t * 0.15f, hw = 0.05f;
+        float r0 = 34, r1 = 38 + val * 60;
+        u32 c = alpha(rainbow((float)t * 0.3f + i * 0.2f, 0.95f), 220);
+        w = quadv(w, c, (P){cx + cosf(a0 - hw) * r0, cy + sinf(a0 - hw) * r0, 0},
+                  (P){cx + cosf(a0 + hw) * r0, cy + sinf(a0 + hw) * r0, 0},
+                  (P){cx + cosf(a0 + hw) * r1, cy + sinf(a0 + hw) * r1, 0},
+                  (P){cx + cosf(a0 - hw) * r1, cy + sinf(a0 - hw) * r1, 0});
+    }
+    float rad = 22 + b[0] * 12;
+    u32 cc = alpha(rainbow((float)t * 0.3f, 0.95f), 150);
+    for (int i = 0; i < 8; i++) {
+        float a0 = i * 0.7854f, a1 = a0 + 0.7854f;
+        w = triC(w, cc, (P){cx, cy, 0}, cc, (P){cx + cosf(a0) * rad, cy + sinf(a0) * rad, 0},
+                 cc, (P){cx + cosf(a1) * rad, cy + sinf(a1) * rad, 0});
+    }
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, (int)(w - v), 0, v);
+}
+
+static void show_msg(const char *m) {
+    frame_begin();
+    bg(0xff200608, 0xff100010);
+    menu_bg();
+    frame_gu_end();
+    txtc(30, 16, 0xff00ffff, "%s", m);
+    frame_swap();
+}
+
+static const char *GLY[5][7] = {
+    {".####", "#....", "#....", ".###.", "....#", "....#", "####."}, /* S */
+    {".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"}, /* A */
+    {"####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."}, /* B */
+    {".####", "#....", "#....", "#....", "#....", "#....", ".####"}, /* C */
+    {"####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."}, /* D */
+};
+static void big_char(float x, float y, float sc, char ch, u32 c) {
+    int gi = ch == 'S' ? 0 : ch == 'A' ? 1 : ch == 'B' ? 2 : ch == 'C' ? 3 : 4;
+    for (int r = 0; r < 7; r++)
+        for (int k = 0; k < 5; k++)
+            if (GLY[gi][r][k] == '#') rect(x + k * sc, y + r * sc, x + (k + 1) * sc, y + (r + 1) * sc, c);
+}
+
+/* ---------- превью музыки ---------- */
+static void preview_stop(void) {
+    if (prev_on) { audio_stop(); prev_on = 0; }
+    for (int b = 0; b < 8; b++) live_band[b] = 0;
+    prev_path[0] = 0;
+}
+static void preview_start(const char *path, const char *name) {
+    preview_stop();
+    show_msg("LOADING...");
+    if (mp3_open(path) < 0) return;
+    audio_start();
+    prev_on = 1;
+    strncpy(prev_path, path, 255); prev_path[255] = 0;
+    strncpy(prev_name, name, 63); prev_name[63] = 0;
+}
+
+static void menu_ship(double t) {
+    const int fl = GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D;
+    sceGuEnable(GU_DEPTH_TEST);
+    sceGumMatrixMode(GU_PROJECTION);
+    sceGumLoadIdentity();
+    sceGumPerspective(55.0f, (float)SCR_W / SCR_H, 0.5f, 50.0f);
+    sceGumMatrixMode(GU_VIEW);
+    sceGumLoadIdentity();
+    ScePspFVector3 eye = {0.7f, 1.3f, 4.6f}, ctr = {0.7f, 0.1f, 0}, up = {0, 1, 0};
+    sceGumLookAt(&eye, &ctr, &up);
+    sceGumMatrixMode(GU_MODEL);
+    sceGumLoadIdentity();
+    g_shx = 2.6f;
+    g_shy = 0.1f * sinf((float)t * 2);
+    g_bank = sinf((float)t) * 0.4f;
+    draw_ship(fl, ramp(fmodf((float)t * 0.15f, 1.0f)), t);
+}
+
+/* ---------- SETTINGS ---------- */
+static void settings_screen(void) {
+    int sel = 0, hold = 0;
+    fade_a = 255;
+    for (;;) {
+        read_pad();
+        if (pressed & PSP_CTRL_CIRCLE) break;
+        if (pressed & PSP_CTRL_UP) sel = (sel + 3) % 4;
+        if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % 4;
+        int dx = 0;
+        if (pressed & PSP_CTRL_RIGHT) dx = 1;
+        if (pressed & PSP_CTRL_LEFT) dx = -1;
+        if (pad.Buttons & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
+            if (++hold > 20 && hold % 2 == 0 && sel < 2) dx = (pad.Buttons & PSP_CTRL_RIGHT) ? 1 : -1;
+        } else hold = 0;
+        if (dx) {
+            if (sel == 0) { sync_ms += dx * 5; if (sync_ms > 300) sync_ms = 300; if (sync_ms < -300) sync_ms = -300; }
+            if (sel == 1) { volume += dx * 5; if (volume > 100) volume = 100; if (volume < 0) volume = 0; }
+            if (sel == 2 && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) opt_bg = !opt_bg;
+            if (sel == 3 && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) opt_flash = !opt_flash;
+        }
+        double t = (double)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6;
+        frame_begin();
+        bg(0xff200608, 0xff100010);
+        menu_bg();
+        rect(16, 44, 176, 46, alpha(rainbow((float)t, 0.95f), 255));
+        for (int i = 0; i < 4; i++) btn(16, 72 + 32 * i, 300, 96 + 32 * i, i == sel, RGB(80, 220, 255));
+        frame_gu_end();
+        txt(2, 3, 0xff00ffff, "S E T T I N G S");
+        const char *lab[4] = {"AUDIO SYNC", "VOLUME", "BACKGROUND VISUALS", "SCREEN FLASHES"};
+        char val[32];
+        for (int i = 0; i < 4; i++) {
+            if (i == 0) snprintf(val, sizeof val, "< %+d ms >", sync_ms);
+            if (i == 1) snprintf(val, sizeof val, "< %d%% >", volume);
+            if (i == 2) snprintf(val, sizeof val, "< %s >", opt_bg ? "ON" : "OFF");
+            if (i == 3) snprintf(val, sizeof val, "< %s >", opt_flash ? "ON" : "OFF");
+            u32 col = i == sel ? 0xff00ffff : 0xffffffff;
+            txt(4, 10 + 4 * i, col, "%s", lab[i]);
+            txt(27, 10 + 4 * i, col, "%s", val);
+        }
+        if (sel == 0) {
+            txt(2, 28, 0xffc0c0c0, "Blocks arrive BEFORE the beat: lower the value.");
+            txt(2, 29, 0xffc0c0c0, "Blocks arrive AFTER the beat: raise the value.");
+        }
+        if (sel == 3) txt(2, 28, 0xffc0c0c0, "Turn off strobing colors during drops.");
+        txt(2, 32, 0xff80ff80, "UP/DOWN select   LEFT/RIGHT change   O back");
+        frame_swap();
+    }
+    cfg_save();
+}
+
+static int quit_main; /* 1 = вернуться в главное меню */
+
 static void reset_run(void) {
     memset(grid, 0, sizeof grid);
     memset(gh, 0, sizeof gh);
@@ -1271,6 +1987,9 @@ static void reset_run(void) {
     burst_t0 = -100;
     od_until = perfect_until = magnet_until = -100;
     for (int i = 0; i < NLANES; i++) glow_t[i] = -100;
+    for (int i = 0; i < 4; i++) pop_t[i] = -100;
+    pop_i = 0;
+    hist_n = 0;
     perfects = 0;
     g_bank = 0;
     next_drop = 0;
@@ -1278,29 +1997,80 @@ static void reset_run(void) {
     memset(parts, 0, sizeof parts);
 }
 
-static void play(const char *path, const char *title) {
-    reset_run();
-    u32 th = hash_name(title);
-    int best = hs_get(th), new_best = 0;
+/* экран перед стартом: инфо о треке, форма волны, START RIDE */
+static int ride_screen(const char *title, const char *artist, const char *fname) {
+    static float wf[200];
+    float emax = 1e-6f;
+    for (int i = 0; i < nwin; i++) if (envA[i] > emax) emax = envA[i];
+    for (int c = 0; c < 200; c++) {
+        int a = (int)((long long)c * nwin / 200), b = (int)((long long)(c + 1) * nwin / 200);
+        if (b <= a) b = a + 1;
+        float m = 0;
+        for (int i = a; i < b && i < nwin; i++) if (envA[i] > m) m = envA[i];
+        wf[c] = sqrtf(m / emax);
+    }
+    int best = hs_get(hash_name(fname));
+    fade_a = 255;
+    for (;;) {
+        read_pad();
+        if (pressed & PSP_CTRL_CROSS) return 1;
+        if (pressed & PSP_CTRL_CIRCLE) return 0;
+        double t = (double)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6;
+        frame_begin();
+        bg(0xff200608, 0xff100010);
+        menu_bg();
+        glass(24, 16, 456, 252, RGB(80, 200, 255));
+        for (int c = 0; c < 200; c++) {
+            float h = 3 + wf[c] * 42;
+            u32 col = ramp(idx_f(intA, duration * c / 200.0));
+            rect(40 + c * 2.0f, 116 - h, 41 + c * 2.0f, 116 + h, alpha(col, 230));
+        }
+        btn(150, 200, 330, 224, 1, ramp(0.5f + 0.5f * sinf((float)t * 3)));
+        frame_gu_end();
+        txtc(30, 3, 0xff00ffff, "%.40s", title);
+        txtc(30, 4, 0xffc0c0c0, "%.40s", artist[0] ? artist : "Unknown artist");
+        int d = (int)duration;
+        txtc(30, 21, 0xffffffff, "TIME %d:%02d    BPM %d    INTENSITY %d%%", d / 60, d % 60, song_bpm, song_int);
+        txtc(30, 23, 0xffc0c0c0, "MODE %s    DIFFICULTY %s    BEST %d", MN[mode], DN[diff], best);
+        txtc(30, 26, 0xffffffff, "START RIDE  [X]");
+        txtc(30, 30, 0xff80ff80, "[O] BACK");
+        frame_swap();
+    }
+}
 
-    if (load_track(path, title) < 0) {
+static void play(const char *path, const char *fname, const char *title, const char *artist) {
+    preview_stop();
+    reset_run();
+    quit_main = 0;
+    u32 th = hash_name(fname);
+    int best = hs_get(th), new_best = 0;
+    show_msg("LOADING TRACK...");
+
+    int lr = load_track(path, fname);
+    if (lr == -9) return;
+    if (lr < 0) {
         for (;;) {
             read_pad();
             frame_begin(); bg(0xff200000, 0xff400000); frame_gu_end();
-            txt(10, 14, 0xff4040ff, "CAN'T LOAD TRACK (bad/short mp3?)");
-            txt(10, 16, 0xffffffff, "Press O to go back");
+            txtc(30, 11, 0xff4040ff, "CAN'T LOAD TRACK  (error %d, open %d)", lr, open_err);
+            txtc(30, 13, 0xffffffff, lr == -1 ? "Decoder can't open this file." : lr == -2 ? "Decoder stopped early or file is too short." : "Too few beats found in this track.");
+            if (lr == -1) txtc(30, 14, 0xffc0c0c0, "Init code: %08x", (unsigned)mp3_init_err);
+            else txtc(30, 14, 0xffc0c0c0, "Windows decoded: %d   Rate: %d Hz", dbg_n, arate);
+            txtc(30, 16, 0xffffffff, "Press O to go back");
             frame_swap();
             if (pressed & PSP_CTRL_CIRCLE) return;
         }
     }
+    if (!ride_screen(title, artist, fname)) return;
     for (int i = 0; i < nblk; i++) if (!blk[i].gray) colored_total++;
 
     if (mp3_open(path) < 0) return;
+    fade_a = 255;
     a_quit = 0; a_paused = 0; a_done = 0; a_samples = 0; a_stamp = 0;
-    int started = 0, paused = 0, chk = 0, finished = 0;
+    int started = 0, paused = 0, chk = 0, finished = 0, restart = 0, leave = 0, pm_sel = 0, res_sel = 0, place = 0;
     float sx = LC;
     double lastt = -PREROLL, now = -PREROLL;
-    unsigned t0 = sceKernelGetSystemTimeLow(), tprev = t0;
+    unsigned t0 = sceKernelGetSystemTimeLow(), tprev = t0, fin_stamp = 0;
 
     for (;;) {
         read_pad();
@@ -1309,24 +2079,50 @@ static void play(const char *path, const char *title) {
         tprev = tn;
         if (dt > 0.05f) dt = 0.05f;
 
-        if (!finished && started && (pressed & PSP_CTRL_START)) {
-            paused = !paused;
-            a_paused = paused;
-            if (!paused) a_stamp = sceKernelGetSystemTimeLow();
-        }
-        if (paused && (pressed & PSP_CTRL_SQUARE)) {
-            /* рестарт трека без повторного анализа */
+        if (restart) {
+            /* перезапуск трека без повторного анализа */
+            restart = 0;
             audio_stop();
             if (mp3_open(path) < 0) break;
             reset_run();
             for (int i = 0; i < nblk; i++) { blk[i].done = 0; if (!blk[i].gray) colored_total++; }
-            started = 0; paused = 0; finished = 0; chk = 0; new_best = 0;
+            started = 0; paused = 0; finished = 0; chk = 0; new_best = 0; pm_sel = 0; res_sel = 0; place = 0;
             sx = LC; lastt = -PREROLL; now = -PREROLL;
             a_paused = 0; a_done = 0; a_stamp = 0; a_samples = 0;
             t0 = sceKernelGetSystemTimeLow(); tprev = t0;
+            fade_a = 255;
             continue;
         }
-        if (paused && (pressed & PSP_CTRL_CIRCLE)) break;
+
+        /* меню паузы */
+        if (!finished && started && !paused && (pressed & PSP_CTRL_START)) {
+            paused = 1; a_paused = 1; pm_sel = 0;
+        } else if (paused) {
+            int act = 0;
+            if (pressed & PSP_CTRL_UP) pm_sel = (pm_sel + 4) % 5;
+            if (pressed & PSP_CTRL_DOWN) pm_sel = (pm_sel + 1) % 5;
+            if (pressed & PSP_CTRL_START) { pm_sel = 0; act = 1; }
+            if (pressed & PSP_CTRL_CROSS) act = 1;
+            if (act) {
+                if (pm_sel == 0) { paused = 0; a_paused = 0; a_stamp = sceKernelGetSystemTimeLow(); }
+                else if (pm_sel == 1) restart = 1;
+                else if (pm_sel == 2) leave = 1;
+                else if (pm_sel == 3) { settings_screen(); fade_a = 0; }
+                else { quit_main = 1; leave = 1; }
+            }
+        }
+        /* меню результатов */
+        if (finished) {
+            if (pressed & PSP_CTRL_UP) res_sel = (res_sel + 2) % 3;
+            if (pressed & PSP_CTRL_DOWN) res_sel = (res_sel + 1) % 3;
+            if (pressed & PSP_CTRL_CROSS) {
+                if (res_sel == 0) restart = 1;
+                else if (res_sel == 1) leave = 1;
+                else { quit_main = 1; leave = 1; }
+            }
+        }
+        if (leave) break;
+        if (restart) continue;
 
         if (!started) {
             double el = (double)(unsigned)(tn - t0) / 1e6;
@@ -1342,6 +2138,9 @@ static void play(const char *path, const char *title) {
         lastt = now;
 
         if (!paused && !finished) {
+            hist_t[hist_n & 127] = (float)now;
+            hist_x[hist_n & 127] = sx;
+            hist_n++;
             /* эффекты */
             update_parts(dt);
             if (now < od_until)
@@ -1377,6 +2176,7 @@ static void play(const char *path, const char *title) {
                 float rad = (now < magnet_until && !k->gray) ? 9.0f : SHIP_HIT[ship_sel];
                 if (k->done || fabs(k->t - now) > 0.06 || fabsf(sx - k->lane) > rad) continue;
                 k->done = 1;
+                int sc0 = score;
                 if (k->gray) {
                     grays++; combo = 0;
                     score -= 50; if (score < 0) score = 0;
@@ -1413,46 +2213,101 @@ static void play(const char *path, const char *title) {
                         hit_col = burst_col = glow_c[k->lane] = GOLD;
                         spawn((sx - LC) * LW, hgt(now) + 0.3f, 0, GOLD, 14);
                     }
+                    int g = score - sc0;
+                    if (g > 0) {
+                        pop_v[pop_i & 3] = g;
+                        pop_t[pop_i & 3] = now;
+                        pop_c[pop_i & 3] = k->bonus ? GOLD : PAL[k->col];
+                        pop_i++;
+                    }
                 }
             }
             if (a_done && started) {
                 finished = 1;
+                fin_stamp = tn;
+                {
+                    int tt = colored_total ? colored_total : 1, pp = hits * 100 / tt;
+                    char r2 = pp >= 95 ? 'S' : pp >= 85 ? 'A' : pp >= 70 ? 'B' : pp >= 50 ? 'C' : 'D';
+                    place = top_add(th, score, maxcombo, r2, pp);
+                }
                 if (score > best) { best = score; new_best = 1; hs_set(th, score); }
             }
         }
 
+        int tot = colored_total ? colored_total : 1;
+        int pc = hits * 100 / tot;
+        char rk = pc >= 95 ? 'S' : pc >= 85 ? 'A' : pc >= 70 ? 'B' : pc >= 50 ? 'C' : 'D';
+
         frame_begin();
         draw_game(now, sx, chk);
-        if (finished) rect(0, 0, SCR_W, SCR_H, 0xa0000000);
-        frame_gu_end();
-
-        txt(1, 5, 0xffffffff, "%.28s", title);
-        txt(1, 6, 0xff00ffff, "SCORE %d", score);
-        txt(1, 7, 0xff80ff80, "x%d  COMBO %d", mult(), combo);
-        txt(1, 8, 0xffc0c0c0, "BEST %d [%s/%s]", best, DN[diff], MN[mode]);
-        if (now < perfect_until) txt(26, 22, 0xff00ffff, "PERFECT!");
-        if (now < magnet_until) txt(25, 10, 0xff40d7ff, "MAGNET %.1f", magnet_until - now);
-        if (now < od_until && ((int)(now * 6) & 1)) txt(20, 12, 0xff40ffff, "** OVERDRIVE x2 **");
-        if (!started) txt(24, 15, 0xff00ffff, "GET READY!");
         if (paused) {
-            txt(26, 14, 0xff00ffff, "PAUSED");
-            txt(14, 16, 0xffffffff, "START: resume   SQUARE: restart   O: quit");
+            rect(0, 0, SCR_W, SCR_H, 0x90000000);
+            glass(160, 60, 320, 206, ramp(0.5f));
+            for (int i = 0; i < 5; i++) btn(166, 80 + 24 * i, 314, 100 + 24 * i, i == pm_sel, RGB(80, 220, 255));
         }
         if (finished) {
-            int tot = colored_total ? colored_total : 1;
-            txt(16, 10, 0xff00ffff, "TRACK COMPLETE!");
-            txt(16, 12, 0xffffffff, "Score:      %d", score);
-            txt(16, 13, 0xffffffff, "Collected:  %d / %d (%d%%)", hits, colored_total, hits * 100 / tot);
-            txt(16, 14, 0xffffffff, "Max combo:  %d", maxcombo);
-            txt(16, 15, 0xffffffff, "Gray: %d   Perfect: %d", grays, perfects);
-            {
-                int pc = hits * 100 / tot;
-                char rk = pc >= 95 ? 'S' : pc >= 85 ? 'A' : pc >= 70 ? 'B' : pc >= 50 ? 'C' : 'D';
-                txt(16, 17, 0xff80ffff, "RANK: %c", rk);
+            rect(0, 0, SCR_W, SCR_H, 0xb0000000);
+            glass(60, 20, 420, 250, ramp(0.8f));
+            u32 rc = rk == 'S' ? GOLD : rk == 'A' ? RGB(80, 255, 120) : rk == 'B' ? RGB(80, 220, 255) : rk == 'C' ? RGB(255, 220, 80) : RGB(200, 90, 90);
+            big_char(340, 72, 8, rk, rc);
+            for (int i = 0; i < 3; i++) btn(130, 168 + 24 * i, 350, 188 + 24 * i, i == res_sel, RGB(80, 220, 255));
+        }
+        frame_gu_end();
+
+        /* HUD */
+        float inow = idx_f(intA, now);
+        if (!finished) {
+            txt(1, 1, 0xff00ffff, "SCORE %d", score);
+            txt(1, 2, 0xff80ff80, "COMBO %d", combo);
+            txt(1, 3, 0xffffffff, "MULT  x%d", mult());
+            txtc(30, 1, 0xffffffff, "%.22s", title);
+            txtc(30, 2, 0xffc0c0c0, "%.22s", artist[0] ? artist : "-");
+            txtc(30, 3, 0xff00ffff, "%s / %s", MN[mode], DN[diff]);
+            txt(43, 1, 0xffffffff, "BPM %d", song_bpm);
+            txt(43, 2, 0xffc0c0c0, "INT %d%%", (int)(inow * 100));
+            txt(43, 3, 0xff80ffff, "SPD %d%%", 100 + (int)(80 * inow));
+            int cs = (int)(now > 0 ? now : 0), ds = (int)duration;
+            txt(1, 32, 0xffffffff, "%d:%02d/%d:%02d", cs / 60, cs % 60, ds / 60, ds % 60);
+            txt(1, 30, 0xff909090, "START: PAUSE");
+            for (int i = 0; i < 4; i++) {
+                int sl = (pop_i - 1 - i) & 3;
+                if (pop_i - 1 - i >= 0 && now < pop_t[sl] + 0.9) {
+                    float f = 1 - (float)((now - pop_t[sl]) / 0.9);
+                    if (f < 0) f = 0;
+                    txt(23 + i * 7, 5, shade(pop_c[sl], f), "+%d", pop_v[sl]);
+                }
             }
-            if (new_best) txt(16, 16, 0xff00ffff, "*** NEW BEST! ***");
-            txt(16, 18, 0xff80ff80, "Press X to continue");
-            if (pressed & PSP_CTRL_CROSS) break;
+            if (now < perfect_until) txtc(30, 22, 0xff00ffff, "PERFECT!");
+            if (now < magnet_until) txtc(30, 10, 0xff40d7ff, "MAGNET %.1f", magnet_until - now);
+            if (now < od_until && ((int)(now * 6) & 1)) txtc(30, 12, 0xff40ffff, "** OVERDRIVE x2 **");
+            if (!started) txtc(30, 15, 0xff00ffff, "GET READY!");
+        }
+        if (paused) {
+            txtc(30, 8, 0xff00ffff, "P A U S E D");
+            static const char *PM[5] = {"RESUME", "RESTART", "CHANGE MUSIC", "SETTINGS", "MAIN MENU"};
+            for (int i = 0; i < 5; i++) txtc(30, 11 + 3 * i, i == pm_sel ? 0xff00ffff : 0xffffffff, "%s", PM[i]);
+        }
+        if (finished) {
+            float k = (float)(tn - fin_stamp) / 1e6f / 1.2f;
+            if (k > 1) k = 1;
+            txtc(30, 4, 0xff00ffff, "R E S U L T S");
+            txt(9, 8, 0xffc0c0c0, "FINAL SCORE");
+            txt(31, 8, 0xffffffff, "%d", (int)(score * k));
+            txt(9, 10, 0xffc0c0c0, "MAX COMBO");
+            txt(31, 10, 0xffffffff, "%d", (int)(maxcombo * k));
+            txt(9, 12, 0xffc0c0c0, "COLLECTED BLOCKS");
+            txt(31, 12, 0xffffffff, "%d / %d", (int)(hits * k), colored_total);
+            txt(9, 14, 0xffc0c0c0, "ACCURACY");
+            txt(31, 14, 0xffffffff, "%d%%", (int)(pc * k));
+            txt(9, 16, 0xffc0c0c0, "SONG COMPLETION");
+            txt(31, 16, 0xffffffff, "100%%");
+            txt(9, 18, 0xffc0c0c0, "PERFECT / GRAY");
+            txt(31, 18, 0xffffffff, "%d / %d", perfects, grays);
+            txt(42, 7, 0xffc0c0c0, "PLAYER RANK");
+            if (place) txtc(30, 20, 0xff00ffff, new_best ? "*** NEW BEST!   LEADERBOARD #%d ***" : "LEADERBOARD  #%d", place);
+            else if (new_best) txtc(30, 20, 0xff00ffff, "*** NEW BEST! ***");
+            static const char *RM[3] = {"PLAY AGAIN", "SELECT ANOTHER SONG", "MAIN MENU"};
+            for (int i = 0; i < 3; i++) txtc(30, 22 + 3 * i, i == res_sel ? 0xff00ffff : 0xffffffff, "%s", RM[i]);
         }
         frame_swap();
     }
@@ -1462,7 +2317,13 @@ static void play(const char *path, const char *title) {
 
 /* ---------- меню ---------- */
 #define MAXT 512
-typedef struct { char path[256]; char name[64]; } Track;
+typedef struct {
+    char path[256];
+    char name[64];
+    char title[48];
+    char artist[32];
+    int dur, tags_done;
+} Track;
 static Track *tr;
 static int ntr;
 
@@ -1479,12 +2340,16 @@ static void scan(const char *dir, int depth) {
                 if (depth < 3) scan(p, depth + 1);
             } else {
                 int n = strlen(e.d_name);
-                if (n > 4 && strcasecmp(e.d_name + n - 4, ".mp3") == 0) {
-                    strncpy(tr[ntr].path, p, 255);
-                    tr[ntr].path[255] = 0;
-                    strncpy(tr[ntr].name, e.d_name, 63);
-                    tr[ntr].name[63] = 0;
-                    tr[ntr].name[n - 4 < 63 ? n - 4 : 63] = 0;
+                if (n > 4 && (strcasecmp(e.d_name + n - 4, ".mp3") == 0 || strcasecmp(e.d_name + n - 4, ".wav") == 0)) {
+                    Track *t = &tr[ntr];
+                    memset(t, 0, sizeof *t);
+                    strncpy(t->path, p, 255);
+                    char tmp[256];
+                    strncpy(tmp, e.d_name, 255);
+                    tmp[255] = 0;
+                    tmp[n - 4] = 0;
+                    ascii_fold(tmp, t->name, sizeof t->name);
+                    t->dur = -2;
                     ntr++;
                 }
             }
@@ -1497,63 +2362,29 @@ static int cmpt(const void *a, const void *b) {
     return strcasecmp(((const Track *)a)->name, ((const Track *)b)->name);
 }
 
-/* ---------- настройки ---------- */
-typedef struct { u32 magic; int sync_ms, ship, mode, diff; } Cfg;
-#define CFG_MAGIC 0x50535346u
-static char cfg_path[256] = "ms0:/PSP/GAME/PSPSurf/settings.bin";
-static void cfg_save(void) {
-    Cfg c = {CFG_MAGIC, sync_ms, ship_sel, mode, diff};
-    SceUID f = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (f >= 0) { sceIoWrite(f, &c, sizeof c); sceIoClose(f); }
-}
-static void cfg_load(void) {
-    Cfg c;
-    SceUID f = sceIoOpen(cfg_path, PSP_O_RDONLY, 0777);
-    if (f < 0) return;
-    int r = sceIoRead(f, &c, sizeof c);
-    sceIoClose(f);
-    if (r != (int)sizeof c || c.magic != CFG_MAGIC) return;
-    sync_ms = c.sync_ms < -300 ? -300 : (c.sync_ms > 300 ? 300 : c.sync_ms);
-    ship_sel = (c.ship >= 0 && c.ship < 3) ? c.ship : 0;
-    mode = (c.mode >= 0 && c.mode < 3) ? c.mode : 0;
-    diff = (c.diff >= 0 && c.diff < 3) ? c.diff : 1;
+static void fill_meta(Track *t) {
+    if (t->tags_done) return;
+    t->tags_done = 1;
+    read_tags(t->path, t->title, sizeof t->title, t->artist, sizeof t->artist);
+    if (!t->title[0]) {
+        char *sep = strstr(t->name, " - ");
+        if (sep) {
+            int n = (int)(sep - t->name);
+            if (n > 31) n = 31;
+            memcpy(t->artist, t->name, n);
+            t->artist[n] = 0;
+            strncpy(t->title, sep + 3, sizeof t->title - 1);
+        } else strncpy(t->title, t->name, sizeof t->title - 1);
+    }
+    t->dur = track_duration(t->path);
 }
 
-static void menu_bg(void) {
-    float t = (float)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6f;
-    float ph = fmodf(t * 0.5f, 1.0f);
-    V *v = (V *)sceGuGetMemory(60 * sizeof(V)), *w = v;
-    for (int k = 0; k < 12; k++) {
-        float u = (k + ph) / 12.0f, y = 150 + u * u * 122;
-        u32 c = alpha(RGB(40, 200, 255), 40 + (int)(u * 90));
-        *w++ = (V){c, 0, y, 0};
-        *w++ = (V){c, SCR_W, y, 0};
-    }
-    for (int j = -8; j <= 8; j++) {
-        u32 c = alpha(RGB(255, 60, 200), 70);
-        *w++ = (V){c, 240.0f + j * 4, 150, 0};
-        *w++ = (V){c, 240.0f + j * 90, SCR_H, 0};
-    }
-    sceGuDisable(GU_DEPTH_TEST);
-    sceGuDrawArray(GU_LINES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, (int)(w - v), 0, v);
-}
-
-static void menu_ship(double t) {
-    const int fl = GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D;
-    sceGuEnable(GU_DEPTH_TEST);
-    sceGumMatrixMode(GU_PROJECTION);
-    sceGumLoadIdentity();
-    sceGumPerspective(55.0f, (float)SCR_W / SCR_H, 0.5f, 50.0f);
-    sceGumMatrixMode(GU_VIEW);
-    sceGumLoadIdentity();
-    ScePspFVector3 eye = {0.7f, 1.3f, 4.6f}, ctr = {0.7f, 0.1f, 0}, up = {0, 1, 0};
-    sceGumLookAt(&eye, &ctr, &up);
-    sceGumMatrixMode(GU_MODEL);
-    sceGumLoadIdentity();
-    g_shx = 2.6f;
-    g_shy = 0.1f * sinf((float)t * 2);
-    g_bank = sinf((float)t) * 0.4f;
-    draw_ship(fl, ramp(fmodf((float)t * 0.15f, 1.0f)), t);
+static void launch_track(Track *t) {
+    fill_meta(t);
+    strncpy(last_path, t->path, 255); last_path[255] = 0;
+    strncpy(last_name, t->name, 63); last_name[63] = 0;
+    cfg_save();
+    play(t->path, t->name, t->title, t->artist);
 }
 
 static void track_select(void) {
@@ -1562,11 +2393,13 @@ static void track_select(void) {
     scan("ms0:/MUSIC", 0);
     if (ntr == 0) scan("ef0:/MUSIC", 0);
     qsort(tr, ntr, sizeof(Track), cmpt);
-    int sel = 0, top = 0, rep = 0;
-    const int ROWS = 20;
+    int sel = 0, top = 0, rep = 0, stable = 0;
+    const int ROWS = 24;
+    fade_a = 255;
     for (;;) {
         read_pad();
         if (pressed & PSP_CTRL_CIRCLE) break;
+        if (prev_on && a_done) preview_stop();
         int mv = 0;
         if (pressed & PSP_CTRL_DOWN) mv = 1, rep = 0;
         if (pressed & PSP_CTRL_UP) mv = -1, rep = 0;
@@ -1575,96 +2408,176 @@ static void track_select(void) {
         }
         if (pressed & PSP_CTRL_RTRIGGER) mv = 10;
         if (pressed & PSP_CTRL_LTRIGGER) mv = -10;
+        if (pressed & PSP_CTRL_RIGHT) diff = (diff + 1) % 3;
+        if (pressed & PSP_CTRL_LEFT) diff = (diff + 2) % 3;
+        if (mv) stable = 0; else if (stable < 100) stable++;
         if (ntr) {
             sel += mv;
             if (sel < 0) sel = 0;
             if (sel >= ntr) sel = ntr - 1;
             if (sel < top) top = sel;
             if (sel >= top + ROWS) top = sel - ROWS + 1;
+            if (stable == 8) fill_meta(&tr[sel]);
+            if (pressed & PSP_CTRL_TRIANGLE) {
+                if (prev_on && strcmp(prev_path, tr[sel].path) == 0) preview_stop();
+                else preview_start(tr[sel].path, tr[sel].name);
+            }
             if (pressed & PSP_CTRL_CROSS) {
-                play(tr[sel].path, tr[sel].name);
-                prevb = pad.Buttons;
+                launch_track(&tr[sel]);
+                if (quit_main) break;
                 continue;
             }
-        }
-        frame_begin();
-        bg(0xff200608, 0xff100010);
-        menu_bg();
-        frame_gu_end();
-        txt(22, 1, 0xff00ffff, "SELECT TRACK");
-        txt(2, 2, 0xffc0c0c0, "Mode: %s   Difficulty: %s", MN[mode], DN[diff]);
-        if (!ntr) {
-            txt(8, 12, 0xff4040ff, "No mp3 found. Put files into ms0:/MUSIC");
-        } else {
-            for (int i = 0; i < ROWS && top + i < ntr; i++) {
-                int k = top + i;
-                int sl = (k == sel);
-                txt(2, 4 + i, sl ? 0xff00ffff : 0xffffffff, "%s %.52s", sl ? ">" : " ", tr[k].name);
-            }
-            static int cs = -1, cd = -1, cm = -1, cb = 0;
-            if (cs != sel || cd != diff || cm != mode) { cs = sel; cd = diff; cm = mode; cb = hs_get(hash_name(tr[sel].name)); }
-            txt(2, 27, 0xffc0c0c0, "Best: %d", cb);
-        }
-        txt(1, 32, 0xff80ff80, "UP/DOWN L/R: select   X: play   O: back");
-        frame_swap();
-    }
-    free(tr);
-    tr = NULL;
-}
-
-static void main_menu(void) {
-    static const char *MD[3] = {"Collect colors, match 3+ in the grid. Avoid gray blocks.",
-                                "No gray blocks. Relax and ride the music.",
-                                "One color only. Pure combo chase, no grid."};
-    static const char *SD[3] = {"Balanced all-rounder.", "Fast and thin. Small hitbox.", "Slow and wide. Big hitbox."};
-    int sel = 0, hold = 0, dirty = 0;
-    for (;;) {
-        read_pad();
-        if (pressed & PSP_CTRL_UP) sel = (sel + 5) % 6;
-        if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % 6;
-        int dx = 0;
-        if (pressed & PSP_CTRL_RIGHT) dx = 1;
-        if (pressed & PSP_CTRL_LEFT) dx = -1;
-        if (pad.Buttons & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
-            if (++hold > 20 && hold % 2 == 0 && sel == 4) dx = (pad.Buttons & PSP_CTRL_RIGHT) ? 1 : -1;
-        } else hold = 0;
-        if (dx) {
-            if (sel == 1) mode = (mode + dx + 3) % 3;
-            if (sel == 2) ship_sel = (ship_sel + dx + 3) % 3;
-            if (sel == 3) diff = (diff + dx + 3) % 3;
-            if (sel == 4) { sync_ms += dx * 5; if (sync_ms > 300) sync_ms = 300; if (sync_ms < -300) sync_ms = -300; }
-            dirty = 1;
-        }
-        if (dirty && !(pad.Buttons & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) { cfg_save(); dirty = 0; }
-        if (pressed & PSP_CTRL_CROSS) {
-            if (sel == 0) { track_select(); prevb = pad.Buttons; continue; }
-            if (sel == 5) { cfg_save(); sceKernelExitGame(); }
         }
         double t = (double)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6;
         frame_begin();
         bg(0xff200608, 0xff100010);
         menu_bg();
+        glass(4, 22, 304, 238, RGB(120, 80, 255));
+        glass(310, 22, 476, 238, RGB(80, 200, 255));
+        if (ntr) rect(8, 32 + (sel - top) * 8, 300, 40 + (sel - top) * 8, 0x60ffff00);
+        for (int i = 0; i < 8; i++) {
+            float h = prev_on ? live_band[i] * 50 : 4 + 3 * sinf((float)t * 2 + i);
+            rect(322 + i * 18.0f, 232 - h, 322 + i * 18.0f + 14, 232, alpha(rainbow((float)t * 0.3f + i * 0.4f, 0.95f), 220));
+        }
+        frame_gu_end();
+        txtc(30, 1, 0xff00ffff, "S E L E C T   M U S I C");
+        if (!ntr) {
+            txtc(20, 14, 0xff4040ff, "No mp3/wav found. Put files into ms0:/MUSIC");
+        } else {
+            for (int i = 0; i < ROWS && top + i < ntr; i++) {
+                int k = top + i;
+                txt(1, 4 + i, k == sel ? 0xff00ffff : 0xffffffff, "%.36s", tr[k].name);
+            }
+            Track *c = &tr[sel];
+            if (c->tags_done) {
+                txt(40, 4, 0xffc0c0c0, "TITLE");
+                txt(40, 5, 0xff00ffff, "%.19s", c->title);
+                txt(40, 6, 0xffc0c0c0, "ARTIST");
+                txt(40, 7, 0xffffffff, "%.19s", c->artist[0] ? c->artist : "-");
+                txt(40, 8, 0xffc0c0c0, "DURATION");
+                if (c->dur >= 0) txt(40, 9, 0xffffffff, "%d:%02d", c->dur / 60, c->dur % 60);
+                else txt(40, 9, 0xffffffff, "?");
+            } else {
+                txt(40, 4, 0xffc0c0c0, "TITLE");
+                txt(40, 5, 0xff00ffff, "%.19s", c->name);
+            }
+            static int cs = -1, cd = -1, cm = -1, cb = 0, ctn = 0;
+            static TE ctop[10];
+            if (cs != sel || cd != diff || cm != mode) { cs = sel; cd = diff; cm = mode; cb = hs_get(hash_name(c->name)); ctn = top_get(hash_name(c->name), ctop); }
+            txt(40, 11, 0xffc0c0c0, "DIFFICULTY  <LEFT/RIGHT>");
+            txt(40, 12, 0xff80ff80, "< %s >", DN[diff]);
+            txt(40, 14, 0xffc0c0c0, "MODE  %s", MN[mode]);
+            txt(40, 15, 0xffc0c0c0, "BEST  %d", cb);
+            txt(40, 16, 0xffc0c0c0, "TOP 3");
+            for (int i = 0; i < 3; i++) {
+                if (i < ctn) txt(40, 17 + i, 0xffffffff, "%d. %d  %c", i + 1, ctop[i].score, ctop[i].rank);
+                else txt(40, 17 + i, 0xff606060, "%d. ---", i + 1);
+            }
+            if (prev_on && strcmp(prev_path, c->path) == 0) txt(40, 21, 0xff40d7ff, "* PREVIEW PLAYING *");
+        }
+        txt(1, 31, 0xff80ff80, "UP/DOWN browse  L/R page  LEFT/RIGHT difficulty");
+        txt(1, 32, 0xff80ff80, "TRIANGLE preview   X start   O back");
+        frame_swap();
+    }
+    cfg_save();
+    free(tr);
+    tr = NULL;
+}
+
+/* ---------- GAME MODES ---------- */
+static void modes_screen(void) {
+    static const char *MD[3] = {"Collect colors, match 3+ in the grid. Avoid gray blocks.",
+                                "No gray blocks. Relax and ride the music.",
+                                "One color only. Pure combo chase, no grid."};
+    static const char *SD[3] = {"Balanced all-rounder.", "Fast and thin. Small hitbox.", "Slow and wide. Big hitbox."};
+    static const char *DD[3] = {"Fewer blocks, relaxed.", "Standard block density.", "Dense blocks, fast reactions."};
+    int sel = 0;
+    fade_a = 255;
+    for (;;) {
+        read_pad();
+        if (pressed & PSP_CTRL_CIRCLE) break;
+        if (pressed & PSP_CTRL_UP) sel = (sel + 2) % 3;
+        if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % 3;
+        int dx = 0;
+        if (pressed & PSP_CTRL_RIGHT) dx = 1;
+        if (pressed & PSP_CTRL_LEFT) dx = -1;
+        if (dx) {
+            if (sel == 0) mode = (mode + dx + 3) % 3;
+            if (sel == 1) ship_sel = (ship_sel + dx + 3) % 3;
+            if (sel == 2) diff = (diff + dx + 3) % 3;
+        }
+        double t = (double)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6;
+        frame_begin();
+        bg(0xff200608, 0xff100010);
+        menu_bg();
+        rect(16, 44, 176, 46, alpha(rainbow((float)t, 0.95f), 255));
+        for (int i = 0; i < 3; i++) btn(16, 72 + 32 * i, 300, 96 + 32 * i, i == sel, RGB(80, 220, 255));
         menu_ship(t);
         frame_gu_end();
-        txt(4, 2, 0xff00ffff, "P S P S U R F");
-        txt(4, 3, 0xff808080, "neon music runner");
-        char val[48];
-        for (int i = 0; i < 6; i++) {
-            const char *lab = i == 0 ? "PLAY" : i == 1 ? "MODE" : i == 2 ? "SHIP" : i == 3 ? "DIFFICULTY" : i == 4 ? "AUDIO SYNC" : "QUIT";
-            val[0] = 0;
-            if (i == 1) snprintf(val, sizeof val, "< %s >", MN[mode]);
-            if (i == 2) snprintf(val, sizeof val, "< %s >", SN[ship_sel]);
-            if (i == 3) snprintf(val, sizeof val, "< %s >", DN[diff]);
-            if (i == 4) snprintf(val, sizeof val, "< %+d ms >", sync_ms);
-            txt(4, 8 + i * 2, i == sel ? 0xff00ffff : 0xffffffff, "%s %-11s %s", i == sel ? ">" : " ", lab, val);
+        txt(2, 3, 0xff00ffff, "G A M E   M O D E S");
+        const char *lab[3] = {"MODE", "SHIP", "DIFFICULTY"};
+        const char *val[3] = {MN[mode], SN[ship_sel], DN[diff]};
+        for (int i = 0; i < 3; i++) {
+            u32 col = i == sel ? 0xff00ffff : 0xffffffff;
+            txt(4, 10 + 4 * i, col, "%s", lab[i]);
+            txt(20, 10 + 4 * i, col, "< %s >", val[i]);
         }
-        if (sel == 1) txt(4, 22, 0xffc0c0c0, "%s", MD[mode]);
-        if (sel == 2) txt(4, 22, 0xffc0c0c0, "%s", SD[ship_sel]);
-        if (sel == 4) {
-            txt(4, 22, 0xffc0c0c0, "Blocks arrive BEFORE the beat: lower.");
-            txt(4, 23, 0xffc0c0c0, "Blocks arrive AFTER the beat: raise.");
+        txt(2, 24, 0xffc0c0c0, "%s", sel == 0 ? MD[mode] : sel == 1 ? SD[ship_sel] : DD[diff]);
+        txt(2, 32, 0xff80ff80, "UP/DOWN select   LEFT/RIGHT change   O back");
+        frame_swap();
+    }
+    cfg_save();
+}
+
+/* ---------- ГЛАВНОЕ МЕНЮ ---------- */
+static void main_menu(void) {
+    static const char *LB[5] = {"PLAY", "SELECT MUSIC", "GAME MODES", "SETTINGS", "EXIT"};
+    int sel = 0;
+    fade_a = 255;
+    for (;;) {
+        read_pad();
+        if (prev_on && a_done) preview_stop();
+        if (pressed & PSP_CTRL_UP) sel = (sel + 4) % 5;
+        if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % 5;
+        if (pressed & PSP_CTRL_CROSS) {
+            if (sel == 0) {
+                SceUID f = last_path[0] ? sceIoOpen(last_path, PSP_O_RDONLY, 0777) : -1;
+                if (f >= 0) {
+                    sceIoClose(f);
+                    static Track lt;
+                    memset(&lt, 0, sizeof lt);
+                    strcpy(lt.path, last_path);
+                    strcpy(lt.name, last_name);
+                    launch_track(&lt);
+                    quit_main = 0;
+                } else { track_select(); quit_main = 0; }
+            } else if (sel == 1) { track_select(); quit_main = 0; }
+            else if (sel == 2) modes_screen();
+            else if (sel == 3) settings_screen();
+            else { preview_stop(); cfg_save(); sceKernelExitGame(); }
+            fade_a = 255;
+            continue;
         }
-        txt(1, 32, 0xff80ff80, "UP/DOWN: select   LEFT/RIGHT: change   X: confirm");
+        double t = (double)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6;
+        frame_begin();
+        bg(0xff200608, 0xff100010);
+        menu_bg();
+        draw_viz(340, 130, t);
+        for (int i = 0; i < 5; i++) btn(16, 72 + 32 * i, 176, 96 + 32 * i, i == sel, RGB(80, 220, 255));
+        {
+            V *wv = GMV(41);
+            float amp = 3 + (prev_on ? live_band[0] : 0.3f) * 7;
+            for (int i = 0; i <= 40; i++)
+                wv[i] = (V){alpha(rainbow((float)t + i * 0.1f, 0.95f), 230), 16.0f + i * 4, 56 + sinf(i * 0.5f + (float)t * 3) * amp, 0};
+            sceGuDrawArray(GU_LINE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 41, 0, wv);
+        }
+        frame_gu_end();
+        txt(2, 3, 0xff00ffff, "P S P S U R F");
+        txt(2, 5, 0xff808080, "neon music runner");
+        for (int i = 0; i < 5; i++) txt(4, 10 + 4 * i, i == sel ? 0xff00ffff : 0xffffffff, "%s", LB[i]);
+        if (prev_on) txtc(30, 30, 0xff40d7ff, "NOW PLAYING: %.34s", prev_name);
+        else if (last_name[0]) txtc(30, 30, 0xff909090, "LAST: %.40s", last_name);
+        txt(1, 32, 0xff80ff80, "UP/DOWN select   X confirm");
         frame_swap();
     }
 }
@@ -1682,6 +2595,18 @@ int main(int argc, char **argv) {
         char *q = strrchr(cfg_path, '/');
         if (q) strcpy(q + 1, "settings.bin");
         else strcpy(cfg_path, "settings.bin");
+    }
+    strcpy(top_path, hs_path);
+    {
+        char *q2 = strrchr(top_path, '/');
+        if (q2) strcpy(q2 + 1, "top10.bin");
+        else strcpy(top_path, "top10.bin");
+    }
+    strcpy(cache_dir, hs_path);
+    {
+        char *q3 = strrchr(cache_dir, '/');
+        if (q3) strcpy(q3 + 1, "cache");
+        else strcpy(cache_dir, "cache");
     }
     setup_cb();
     scePowerSetClockFrequency(333, 333, 166);
