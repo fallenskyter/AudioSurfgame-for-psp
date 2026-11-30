@@ -19,6 +19,8 @@
 #include <strings.h>
 #include <stdarg.h>
 #include <math.h>
+#include <malloc.h>
+#include <psputils.h>
 
 PSP_MODULE_INFO("PSPSurf", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
@@ -103,31 +105,17 @@ static void frame_begin(void) {
     sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
 }
 static void rect(float x0, float y0, float x1, float y1, u32 c);
+static void text_flush(void);
 static void frame_gu_end(void) {
-    if (fade_a > 0) {
-        rect(0, 0, SCR_W, SCR_H, (u32)fade_a << 24);
-        fade_a -= 14;
-        if (fade_a < 0) fade_a = 0;
-    }
     sceGuFinish();
     sceGuSync(0, 0);
     pspDebugScreenSetOffset(draw_off);
 }
 static void frame_swap(void) {
+    text_flush();
     sceDisplayWaitVblankStart();
     sceGuSwapBuffers();
     draw_off = draw_off ? 0 : FRAME_SIZE;
-}
-
-static void txt(int x, int y, u32 col, const char *fmt, ...) {
-    char b[128];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
-    va_end(ap);
-    pspDebugScreenSetXY(x, y);
-    pspDebugScreenSetTextColor(col);
-    pspDebugScreenPuts(b);
 }
 
 static void rect(float x0, float y0, float x1, float y1, u32 c) {
@@ -146,6 +134,307 @@ static void bg(u32 top, u32 bot) {
     sceGuDisable(GU_DEPTH_TEST);
     sceGuDrawArray(GU_TRIANGLE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, v);
 }
+
+/* ---------- скруглённые панели ---------- */
+#define RSEG 6
+#define F2D (GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
+static void rr_path(float x0, float y0, float x1, float y1, float r, float *px, float *py) {
+    float cxs[4] = {x0 + r, x1 - r, x1 - r, x0 + r}, cys[4] = {y0 + r, y0 + r, y1 - r, y1 - r};
+    float a0[4] = {3.14159f, 4.71239f, 0.0f, 1.5708f};
+    int n = 0;
+    for (int k = 0; k < 4; k++)
+        for (int j = 0; j <= RSEG; j++) {
+            float a = a0[k] + j * 1.5708f / RSEG;
+            px[n] = cxs[k] + r * cosf(a);
+            py[n] = cys[k] + r * sinf(a);
+            n++;
+        }
+}
+static void rrect(float x0, float y0, float x1, float y1, float r, u32 c) {
+    float m = (x1 - x0) * 0.5f;
+    if (r > m) r = m;
+    m = (y1 - y0) * 0.5f;
+    if (r > m) r = m;
+    if (r < 0) r = 0;
+    const int N = 4 * (RSEG + 1);
+    float px[4 * (RSEG + 1)], py[4 * (RSEG + 1)];
+    rr_path(x0, y0, x1, y1, r, px, py);
+    V *v = (V *)sceGuGetMemory((N + 2) * sizeof(V));
+    v[0] = (V){c, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, 0};
+    for (int i = 0; i < N; i++) v[1 + i] = (V){c, px[i], py[i], 0};
+    v[N + 1] = v[1];
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDrawArray(GU_TRIANGLE_FAN, F2D, N + 2, 0, v);
+}
+static void rring(float x0, float y0, float x1, float y1, float r, float w, u32 c) {
+    float m = (x1 - x0) * 0.5f;
+    if (r > m) r = m;
+    m = (y1 - y0) * 0.5f;
+    if (r > m) r = m;
+    if (r < w) r = w;
+    const int N = 4 * (RSEG + 1);
+    float ox[4 * (RSEG + 1)], oy[4 * (RSEG + 1)], ix[4 * (RSEG + 1)], iy[4 * (RSEG + 1)];
+    rr_path(x0, y0, x1, y1, r, ox, oy);
+    rr_path(x0 + w, y0 + w, x1 - w, y1 - w, r - w, ix, iy);
+    V *v = (V *)sceGuGetMemory((N + 1) * 2 * sizeof(V));
+    for (int i = 0; i <= N; i++) {
+        int k = i % N;
+        v[2 * i] = (V){c, ox[k], oy[k], 0};
+        v[2 * i + 1] = (V){c, ix[k], iy[k], 0};
+    }
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDrawArray(GU_TRIANGLE_STRIP, F2D, (N + 1) * 2, 0, v);
+}
+
+/* ---------- гладкий векторный шрифт: штрихи -> антиалиасный атлас ---------- */
+#define FA_W 256
+#define FA_H 512
+#define CELL_W 32
+#define CELL_H 48
+#define FSC 2.9f
+static unsigned int *fatlas;
+static float g_lb[64], g_adv[64];
+/* символы 32..95; строчные буквы рисуются как уменьшенные заглавные */
+static const char *GLYPH[64] = {
+    "",                                                                           /* space */
+    "4,0 4,8 / 4,11.4 4,11.9",                                                    /* ! */
+    "2.5,0 2.5,3.5 / 5.5,0 5.5,3.5",                                              /* " */
+    "2.5,1 1.5,11 / 6.5,1 5.5,11 / 0.5,4.2 7.5,4.2 / 0,7.8 7,7.8",                /* # */
+    "7.5,2.5 6,1 4,0.8 2,1 0.8,2.8 1.2,4.8 4,6 6.8,7.2 7.6,9.2 6.2,11 4,11.4 2,11 0.5,9.5 / 4,-0.5 4,12.5", /* $ */
+    "0.5,0.5 2.5,0.5 2.5,3.2 0.5,3.2 0.5,0.5 / 5.5,8.8 7.5,8.8 7.5,11.5 5.5,11.5 5.5,8.8 / 7.5,0.5 0.5,11.5", /* % */
+    "7.5,12 2.2,5.8 1.5,3.5 2.5,1.2 4.5,0.8 6,2 5.8,4.2 1.8,8 1,10 2.2,11.8 4.5,12 6.5,10.5 7.8,7.5",         /* & */
+    "4,0 4,3.5",                                                                  /* ' */
+    "5.5,0 3.5,2 2.5,5 2.5,7 3.5,10 5.5,12",                                      /* ( */
+    "2.5,0 4.5,2 5.5,5 5.5,7 4.5,10 2.5,12",                                      /* ) */
+    "4,3 4,9 / 1.2,4.5 6.8,7.5 / 6.8,4.5 1.2,7.5",                                /* * */
+    "1,6.5 7,6.5 / 4,3.5 4,9.5",                                                  /* + */
+    "4.3,11 3.6,13.5",                                                            /* , */
+    "1.2,6.5 6.8,6.5",                                                            /* - */
+    "4,11.5 4,11.9",                                                              /* . */
+    "0.5,12 7.5,0",                                                               /* / */
+    "2.5,0 5.5,0 7,2 7.5,4 7.5,8 7,10 5.5,12 2.5,12 1,10 0.5,8 0.5,4 1,2 2.5,0",  /* 0 */
+    "1.5,3 4.5,0 4.5,12 / 1.5,12 7.5,12",                                         /* 1 */
+    "0.5,3 1.5,1 3.5,0 5,0 7,1 7.5,3 7,5 0.5,12 8,12",                            /* 2 */
+    "0.5,1.5 3,0 5,0 7,1 7.5,3 6.5,5 4,6 6.5,7 7.5,9 7,11 5,12 3,12 0.5,10.5",    /* 3 */
+    "6,12 6,0 0,8.5 8,8.5",                                                       /* 4 */
+    "7.5,0 1,0 0.5,5.5 3,5 5,5 7,6 7.8,8 7.5,10.5 5.5,12 3,12 0.5,10.5",          /* 5 */
+    "7,1.5 5,0 3,0 1,1.5 0,4 0,8 1,10.5 3,12 5,12 7,10.5 8,8.5 7.5,6.5 5.5,5.5 3.5,5.5 1.5,6.5 0,8", /* 6 */
+    "0,0 8,0 3.5,12",                                                             /* 7 */
+    "4,6 2,5.5 0.7,4 0.7,2 2,0.5 4,0 6,0.5 7.3,2 7.3,4 6,5.5 4,6 1.5,6.7 0.2,8.5 0.2,10 1.5,11.5 4,12 6.5,11.5 7.8,10 7.8,8.5 6.5,6.7 4,6", /* 8 */
+    "1,10.5 3,12 5,12 7,10.5 8,8 8,4 7,1.5 5,0 3,0 1,1.5 0,3.5 0.5,5.5 2.5,6.5 4.5,6.5 6.5,5.5 8,4",        /* 9 */
+    "4,3.5 4,3.9 / 4,10.5 4,10.9",                                                /* : */
+    "4,3.5 4,3.9 / 4.3,10 3.6,12.5",                                              /* ; */
+    "7,1.5 1.2,6.5 7,11.5",                                                       /* < */
+    "1,4.5 7,4.5 / 1,8.5 7,8.5",                                                  /* = */
+    "1,1.5 6.8,6.5 1,11.5",                                                       /* > */
+    "0.5,2.5 1.5,0.8 4,0 6,0.8 7.5,2.5 7,5 4,7 4,8.5 / 4,11.5 4,11.9",            /* ? */
+    "7.5,10 6,11.5 3.5,11.8 1.5,10.5 0.5,7.5 0.8,4 2.5,1.5 4.5,0.5 6.5,1.2 7.8,3.5 7.8,8 6.5,8.8 5.5,7.5 5.8,4.5 4.5,3.5 3.2,4.2 2.8,6.5 3.5,8.2 5,8.2", /* @ */
+    "0,12 4,0 8,12 / 1.7,7.5 6.3,7.5",                                            /* A */
+    "0,12 0,0 5,0 7,1.5 7,4.5 5,6 0,6 / 5,6 7.5,7.5 7.5,10.5 5.5,12 0,12",        /* B */
+    "8,3 6.5,1 4.5,0 3,0 1,1.5 0,4 0,8 1,10.5 3,12 4.5,12 6.5,11 8,9",            /* C */
+    "0,0 0,12 4,12 6.5,10.5 8,8 8,4 6.5,1.5 4,0 0,0",                             /* D */
+    "8,0 0,0 0,12 8,12 / 0,6 6,6",                                                /* E */
+    "8,0 0,0 0,12 / 0,6 6,6",                                                     /* F */
+    "8,3 6.5,1 4.5,0 3,0 1,1.5 0,4 0,8 1,10.5 3,12 4.5,12 6.5,11 8,9 8,7 4.5,7",  /* G */
+    "0,0 0,12 / 8,0 8,12 / 0,6 8,6",                                              /* H */
+    "2,0 6,0 / 4,0 4,12 / 2,12 6,12",                                             /* I */
+    "6,0 6,9 5,11 3.5,12 2,12 0.5,11 0,9",                                        /* J */
+    "0,0 0,12 / 8,0 0,7 / 3,5 8,12",                                              /* K */
+    "0,0 0,12 8,12",                                                              /* L */
+    "0,12 0,0 4,7 8,0 8,12",                                                      /* M */
+    "0,12 0,0 8,12 8,0",                                                          /* N */
+    "2.5,0 5.5,0 7.5,2 8,4 8,8 7.5,10 5.5,12 2.5,12 0.5,10 0,8 0,4 0.5,2 2.5,0",  /* O */
+    "0,12 0,0 5,0 7.5,1.5 8,3.5 7.5,5.5 5,7 0,7",                                 /* P */
+    "2.5,0 5.5,0 7.5,2 8,4 8,8 7.5,10 5.5,12 2.5,12 0.5,10 0,8 0,4 0.5,2 2.5,0 / 5,9 8.5,12.5", /* Q */
+    "0,12 0,0 5,0 7.5,1.5 8,3.5 7.5,5.5 5,7 0,7 / 3.5,7 8,12",                    /* R */
+    "8,2.5 6.5,0.8 4,0 2,0.8 0.5,2.5 0.5,4.5 2,6 6,6.5 7.5,8 7.5,10 6,11.5 4,12 1.5,11.2 0,9.5", /* S */
+    "0,0 8,0 / 4,0 4,12",                                                         /* T */
+    "0,0 0,8 1,10.5 3,12 5,12 7,10.5 8,8 8,0",                                    /* U */
+    "0,0 4,12 8,0",                                                               /* V */
+    "0,0 2,12 4,5 6,12 8,0",                                                      /* W */
+    "0,0 8,12 / 8,0 0,12",                                                        /* X */
+    "0,0 4,6 8,0 / 4,6 4,12",                                                     /* Y */
+    "0,0 8,0 0,12 8,12",                                                          /* Z */
+    "5,0 2,0 2,12 5,12",                                                          /* [ */
+    "0.5,0 7.5,12",                                                               /* \ */
+    "3,0 6,0 6,12 3,12",                                                          /* ] */
+    "1,5 4,0 7,5",                                                                /* ^ */
+    "0,13 8,13",                                                                  /* _ */
+};
+
+static float seg_dist(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    float t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    float qx = ax + t * dx - px, qy = ay + t * dy - py;
+    return sqrtf(qx * qx + qy * qy);
+}
+static int parse_glyph(const char *p, float *seg, int maxseg, float *minx, float *maxx) {
+    int n = 0, have = 0;
+    float px = 0, py = 0;
+    *minx = 99; *maxx = -99;
+    while (*p) {
+        if (*p == '/') { have = 0; p++; continue; }
+        if (*p == ' ') { p++; continue; }
+        char *e;
+        float x = strtof(p, &e);
+        if (e == p) break;
+        p = e;
+        if (*p == ',') p++;
+        float y = strtof(p, &e);
+        p = e;
+        if (x < *minx) *minx = x;
+        if (x > *maxx) *maxx = x;
+        if (have && n < maxseg) {
+            seg[4 * n] = px; seg[4 * n + 1] = py; seg[4 * n + 2] = x; seg[4 * n + 3] = y;
+            n++;
+        }
+        px = x; py = y; have = 1;
+    }
+    return n;
+}
+static void font_init(void) {
+    fatlas = (unsigned int *)memalign(16, FA_W * FA_H * 4);
+    if (!fatlas) return;
+    memset(fatlas, 0, FA_W * FA_H * 4);
+    const float hw = 0.9f;
+    for (int gi = 0; gi < 64; gi++) {
+        float seg[4 * 40], minx, maxx;
+        int n = parse_glyph(GLYPH[gi], seg, 40, &minx, &maxx);
+        if (n == 0) { minx = 0; maxx = 0; }
+        g_lb[gi] = n ? minx : 0;
+        g_adv[gi] = n ? (maxx - minx) + 3.0f : 4.5f;
+        if (!n) continue;
+        int bx = (gi % 8) * CELL_W, by = (gi / 8) * CELL_H;
+        for (int cy = 0; cy < CELL_H; cy++)
+            for (int cx = 0; cx < CELL_W; cx++) {
+                float ux = (cx + 0.5f) / FSC - 1.5f, uy = (cy + 0.5f) / FSC - 2.0f;
+                float d = 1e9f;
+                for (int k = 0; k < n; k++) {
+                    float dd = seg_dist(ux, uy, seg[4 * k], seg[4 * k + 1], seg[4 * k + 2], seg[4 * k + 3]);
+                    if (dd < d) d = dd;
+                }
+                float cov = (hw - d) * FSC + 0.5f;
+                if (cov <= 0) continue;
+                if (cov > 1) cov = 1;
+                fatlas[(by + cy) * FA_W + bx + cx] = ((unsigned)(cov * 255) << 24) | 0x00ffffffu;
+            }
+    }
+    sceKernelDcacheWritebackAll();
+}
+
+typedef struct { float x, y, cap; u32 c; int al; char s[96]; } TQ;
+typedef struct { float u, v; u32 c; float x, y, z; } VT;
+static TQ tq[320];
+static int tq_n;
+static float t_scale = 1.0f;
+
+static float tw_measure(const char *s, float cap) {
+    float k = cap / 12.0f, w = 0;
+    for (; *s; s++) {
+        int c = (unsigned char)*s;
+        float kk = k;
+        if (c >= 'a' && c <= 'z') { c -= 32; kk = k * 0.8f; }
+        if (c < 32 || c > 95) c = '?';
+        w += g_adv[c - 32] * kk;
+    }
+    return w;
+}
+static void txt_push(float x, float y, float cap, u32 c, int al, const char *s) {
+    if (tq_n >= 320) return;
+    TQ *q = &tq[tq_n++];
+    q->x = x; q->y = y; q->cap = cap; q->c = c; q->al = al;
+    strncpy(q->s, s, 95);
+    q->s[95] = 0;
+}
+static void txtp(float x, float y, float cap, u32 col, const char *fmt, ...) {
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    txt_push(x, y, cap, col, 0, b);
+}
+static void txtpc(float cx, float y, float cap, u32 col, const char *fmt, ...) {
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    txt_push(cx, y, cap, col, 1, b);
+}
+/* старый интерфейс по сетке 8x8 (колонка, строка) */
+static void txt(int x, int y, u32 col, const char *fmt, ...) {
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    txt_push(x * 8.0f, y * 8.0f, 7.8f * t_scale, col, 0, b);
+}
+static void txtc(int cxc, int row, u32 col, const char *fmt, ...) {
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    txt_push(cxc * 8.0f, row * 8.0f, 7.8f * t_scale, col, 1, b);
+}
+
+static void text_flush(void) {
+    sceGuStart(GU_DIRECT, list);
+    if (tq_n && fatlas) {
+        int ng = 0;
+        for (int i = 0; i < tq_n; i++)
+            for (const char *p = tq[i].s; *p; p++) if (*p != ' ') ng++;
+        VT *v = (VT *)sceGuGetMemory((ng * 4 + 2) * sizeof(VT)), *w = v;
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < tq_n; i++) {
+                TQ *q = &tq[i];
+                float k = q->cap / 12.0f, x = q->x;
+                if (q->al) x -= tw_measure(q->s, q->cap) * 0.5f;
+                float base = q->y + 12 * k;
+                u32 col = pass == 0 ? 0xa0000000u : q->c;
+                float ox = pass == 0 ? 1.0f : 0.0f;
+                for (const char *p = q->s; *p; p++) {
+                    int c = (unsigned char)*p;
+                    float kk = k;
+                    if (c >= 'a' && c <= 'z') { c -= 32; kk = k * 0.8f; }
+                    if (c < 32 || c > 95) c = '?';
+                    int gi = c - 32;
+                    if (c != ' ') {
+                        float x0 = x + (-1.5f - g_lb[gi]) * kk, y0 = base + (-2.0f - 12.0f) * kk;
+                        float x1 = x0 + (CELL_W / FSC) * kk, y1 = y0 + (CELL_H / FSC) * kk;
+                        float u0 = (gi % 8) * (float)CELL_W / FA_W, v0 = (gi / 8) * (float)CELL_H / FA_H;
+                        float u1 = u0 + (float)CELL_W / FA_W, v1 = v0 + (float)CELL_H / FA_H;
+                        w[0] = (VT){u0, v0, col, x0 + ox, y0 + ox, 0};
+                        w[1] = (VT){u1, v1, col, x1 + ox, y1 + ox, 0};
+                        w += 2;
+                    }
+                    x += g_adv[gi] * kk;
+                }
+            }
+        sceGuEnable(GU_TEXTURE_2D);
+        sceGuTexMode(GU_PSM_8888, 0, 0, 0);
+        sceGuTexImage(0, FA_W, FA_H, FA_W, fatlas);
+        sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
+        sceGuTexFilter(GU_LINEAR, GU_LINEAR);
+        sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+        sceGuDisable(GU_DEPTH_TEST);
+        sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, (int)(w - v), 0, v);
+        sceGuDisable(GU_TEXTURE_2D);
+    }
+    tq_n = 0;
+    if (fade_a > 0) {
+        rect(0, 0, SCR_W, SCR_H, (u32)fade_a << 24);
+        fade_a -= 14;
+        if (fade_a < 0) fade_a = 0;
+    }
+    sceGuFinish();
+    sceGuSync(0, 0);
+}
+
 
 /* ---------- ввод ---------- */
 static SceCtrlData pad;
@@ -166,7 +455,7 @@ static unsigned char *cmem;
 static int csize;
 static char cpath[256];
 static int mp3_pos;
-static int open_err, dbg_n, mp3_init_err;
+static int open_err, dbg_n, mp3_init_err, mp3_end;
 static const char *prog_label = "ANALYZING TRACK...";
 static unsigned prog_t0;
 static void draw_progress(const char *title, int pct);
@@ -275,6 +564,7 @@ static int mp3_open(const char *path) {
     if (mp3fd < 0) return -1;
     mp3size = sceIoLseek32(mp3fd, 0, PSP_SEEK_END);
     sceIoLseek32(mp3fd, 0, PSP_SEEK_SET);
+    mp3_end = mp3size;
     wav_mode = 0;
     if (is_wav(path)) return wav_open();
     /* весь файл в память: никаких задержек карты памяти при игре */
@@ -317,11 +607,13 @@ static int mp3_open(const char *path) {
         start = 10 + (((h[6] & 0x7f) << 21) | ((h[7] & 0x7f) << 14) | ((h[8] & 0x7f) << 7) | (h[9] & 0x7f));
     if (start >= mp3size) start = 0;
     if (cmem) start = find_first_frame(cmem, mp3size, start);
+    /* ID3v1-хвост в конце файла сбивает декодер: отрезаем его */
+    if (cmem && mp3size > 128 && !memcmp(cmem + mp3size - 128, "TAG", 3)) mp3_end = mp3size - 128;
 
     SceMp3InitArg a;
     memset(&a, 0, sizeof a);
     a.mp3StreamStart = start;
-    a.mp3StreamEnd = mp3size;
+    a.mp3StreamEnd = mp3_end;
     a.mp3Buf = mp3buf;
     a.mp3BufSize = sizeof mp3buf;
     a.pcmBuf = pcmbuf;
@@ -336,6 +628,7 @@ static int mp3_open(const char *path) {
         sceIoClose(mp3fd); mp3fd = -1;
         return -3;
     }
+    sceMp3SetLoopNum(mp3h, 0); /* без зацикливания потока */
     mp3rate = sceMp3GetSamplingRate(mp3h);
     mp3ch = sceMp3GetMp3ChannelNum(mp3h);
     if (mp3ch < 1) mp3ch = 2;
@@ -517,7 +810,8 @@ static const char *SN[3] = {"VECTOR", "NEEDLE", "MANTA"};
 static const float SHIP_SPDM[3] = {1.0f, 1.25f, 0.85f};
 static const float SHIP_HIT[3] = {0.65f, 0.5f, 0.8f};
 #define SSPD (SHIP_SPD * SHIP_SPDM[ship_sel])
-static float *bandA;      /* 8 полос эквалайзера на окно */
+static float *bandA;
+static float *hillA;      /* 8 полос эквалайзера на окно */
 static int theme;         /* фон конкретной песни */
 static float theme_h, curve_ph1, curve_ph2;
 static int song_bpm, song_int;
@@ -535,7 +829,8 @@ static float idx_f(const float *a, double t) {
     return a[i] * (1 - f) + a[i + 1] * f;
 }
 static float hgt(double t) {
-    return -HILL * idx_f(intA, t) + 4.5f * sinf((float)t * 0.55f + curve_ph2) + 1.8f * sinf((float)t * 1.1f + curve_ph1);
+    /* длинные плавные холмы: период ~28 с и ~63 с + очень сглаженная громкость */
+    return -HILL * idx_f(hillA, t) + 6.5f * sinf((float)t * 0.22f + curve_ph2) + 2.5f * sinf((float)t * 0.10f + curve_ph1);
 }
 static float band_f(int b, double t) {
     double p = t * arate / WIN;
@@ -646,7 +941,7 @@ static int load_track(const char *path, const char *title) {
     int cap = 8192, n = 0;
     float *e = malloc(cap * 4), *l = malloc(cap * 4), *h = malloc(cap * 4);
     double aE = 0, aL = 0, aH = 0;
-    int cnt = 0, lastpct = -1, calls = 0;
+    int cnt = 0, lastpct = -1, calls = 0, maxpos = 0, tail = 0;
     float lp = 0, prev = 0;
     arate = cached ? crate : mp3rate;
     float *bn = malloc(cap * 8 * 4);
@@ -660,6 +955,10 @@ static int load_track(const char *path, const char *title) {
         short *p;
         int fr = mp3_decode(&p);
         if (fr <= 0) break;
+        /* поток зациклился или декодер крутится после конца файла: выходим */
+        if (mp3_pos > maxpos) maxpos = mp3_pos;
+        if (maxpos - mp3_pos > mp3size / 4) break;
+        if (mp3_pos >= mp3_end && ++tail > 600) break;
         for (int i = 0; i < fr; i++) {
             float m = (mp3ch == 2) ? (p[2 * i] + p[2 * i + 1]) * (0.5f / 32768.f) : p[i] / 32768.f;
             lp += 0.02f * (m - lp);
@@ -703,9 +1002,15 @@ static int load_track(const char *path, const char *title) {
     } else {
         mp3_close();
         if (cancelled) { free(e); free(l); free(h); free(bn); return -9; }
-        if (n >= 128) ana_save(ckey, e, l, h, bn, n, arate);
+        if (n >= 128) {
+            prog_label = "SAVING CACHE...";
+            draw_progress(title, 100);
+            ana_save(ckey, e, l, h, bn, n, arate);
+        }
     }
     dbg_n = n;
+    prog_label = "BUILDING LEVEL...";
+    draw_progress(title, 100);
     if (n < 128) { free(e); free(l); free(h); free(bn); return -2; }
     nwin = n;
     duration = (double)n * WIN / arate;
@@ -732,6 +1037,21 @@ static int load_track(const char *path, const char *title) {
     for (int i = 0; i < n; i++) intA[i] = (intA[i] - mn) / (mx - mn + 1e-9f);
     intA[n] = intA[n - 1]; envN[n] = envN[n - 1];
     intA[n + 1] = intA[n]; envN[n + 1] = envN[n];
+
+    /* сильно сглаженная громкость для холмов (окно ~9 с) */
+    free(hillA);
+    hillA = (float *)malloc((n + 2) * sizeof(float));
+    {
+        float *ps = (float *)malloc((n + 1) * sizeof(float));
+        ps[0] = 0;
+        for (int i = 0; i < n; i++) ps[i + 1] = ps[i] + intA[i];
+        for (int i = 0; i < n; i++) {
+            int a = i - 200 < 0 ? 0 : i - 200, b = i + 201 > n ? n : i + 201;
+            hillA[i] = (ps[b] - ps[a]) / (b - a);
+        }
+        hillA[n] = hillA[n + 1] = hillA[n - 1];
+        free(ps);
+    }
 
     /* полосы эквалайзера для фона */
     free(bandA);
@@ -1446,11 +1766,9 @@ static void draw_theme(double now, int indrop) {
 }
 
 static void glass(float x0, float y0, float x1, float y1, u32 acc) {
-    rect(x0, y0, x1, y1, 0x8c2a1408);
-    rect(x0, y0, x1, y0 + 1, alpha(0xffffff, 0x50));
-    rect(x0, y1 - 1, x1, y1, alpha(acc, 0xa0));
-    rect(x0, y0, x0 + 1, y1, alpha(acc, 0x60));
-    rect(x1 - 1, y0, x1, y1, alpha(acc, 0x60));
+    rrect(x0, y0, x1, y1, 7, 0x8c2a1408);
+    rrect(x0 + 1.5f, y0 + 1.5f, x1 - 1.5f, y0 + (y1 - y0) * 0.42f, 5, alpha(0xffffff, 0x12));
+    rring(x0, y0, x1, y1, 7, 1.3f, alpha(acc, 0xb0));
 }
 
 static void draw_game(double now, float sx, int chk) {
@@ -1486,16 +1804,17 @@ static void draw_game(double now, float sx, int chk) {
     for (int i = 0; i < 60; i++) {
         float x = (float)((i * 7919) % 480), y = (float)((i * 104729) % 140);
         int a = 60 + (int)(90 * (0.5f + 0.5f * sinf((float)now * 2 + i))) + (int)(100 * hi);
+        rect(x - 1, y - 1, x + 3, y + 3, alpha(RGB(200, 220, 255), a / 5));
         rect(x, y, x + 2, y + 2, alpha(RGB(255, 255, 255), a));
     }
     if (opt_bg) draw_theme(now, indrop);
 
     sceGumMatrixMode(GU_PROJECTION);
     sceGumLoadIdentity();
-    sceGumPerspective(60.0f + 8.0f * odk + 4.0f * bass + 5.0f * inow, (float)SCR_W / SCR_H, 0.5f, 90.0f);
+    sceGumPerspective(60.0f + 8.0f * odk + 1.5f * bass + 4.0f * inow, (float)SCR_W / SCR_H, 0.5f, 90.0f);
     sceGumMatrixMode(GU_VIEW);
     sceGumLoadIdentity();
-    ScePspFVector3 eye = {shx * 0.5f + sinf((float)now * 70) * 0.08f * shake, hgt(now) + 2.4f + bass * 0.07f + cosf((float)now * 83) * 0.06f * shake, 4.5f};
+    ScePspFVector3 eye = {shx * 0.5f + sinf((float)now * 70) * 0.08f * shake, hgt(now) + 2.4f + bass * 0.02f + cosf((float)now * 83) * 0.06f * shake, 4.5f};
     ScePspFVector3 ctr = {shx * 0.4f + coff(now + 12.0 / SPEED) * 0.7f, hgt(now + 12.0 / SPEED) + 0.2f, -12.0f};
     float roll = -g_s0 * 0.02f;
     if (roll > 0.3f) roll = 0.3f;
@@ -1562,6 +1881,7 @@ static void draw_game(double now, float sx, int chk) {
         int nc = (k1 - k0 + 1) * NLANES;
         V *cv = GMV(nc * 24), *w = cv;
         V *gq = GMV(nc * 6), *gw = gq;
+        V *hq = GMV(nc * 24), *hp = hq;
         for (int k = k0; k <= k1; k++) {
             double ta = k * 0.2 + 0.025, tb = k * 0.2 + 0.175;
             float za = -(float)(ta - now) * SPEED, zb = -(float)(tb - now) * SPEED;
@@ -1578,6 +1898,13 @@ static void draw_game(double now, float sx, int chk) {
                 w = vseg(w, c, x1 + oa, x1 + ob, 0.03f, ya, za, yb, zb);
                 w = hseg(w, c, x0 + oa, x1 + oa, ya, za, 0.04f);
                 w = hseg(w, c, x0 + ob, x1 + ob, yb, zb, 0.04f);
+                {
+                    u32 hc = alpha(cc, a / 5);
+                    hp = vseg(hp, hc, x0 + oa, x0 + ob, 0.1f, ya, za, yb, zb);
+                    hp = vseg(hp, hc, x1 + oa, x1 + ob, 0.1f, ya, za, yb, zb);
+                    hp = hseg(hp, hc, x0 + oa, x1 + oa, ya, za, 0.12f);
+                    hp = hseg(hp, hc, x0 + ob, x1 + ob, yb, zb, 0.12f);
+                }
                 if (now - glow_t[l] < 0.7 && ta - now > -0.25) {
                     float tf = 1 - (float)((now - glow_t[l]) / 0.7);
                     float df = 1 - (float)((ta - now) / 1.1);
@@ -1589,6 +1916,9 @@ static void draw_game(double now, float sx, int chk) {
                 }
             }
         }
+        additive(1);
+        sceGumDrawArray(GU_TRIANGLES, fl, (int)(hp - hq), 0, hq);
+        additive(0);
         if (gw > gq) {
             additive(1);
             sceGumDrawArray(GU_TRIANGLES, fl, (int)(gw - gq), 0, gq);
@@ -1733,9 +2063,9 @@ static void draw_game(double now, float sx, int chk) {
             for (int i = 0; i <= pos; i++) { g3[i] = gv2[i]; g3[i].c = ramp(idx_f(intA, duration * i / 77.0)); }
             sceGuDrawArray(GU_LINE_STRIP, F2, pos + 1, 0, g3);
         }
-        rect(112, 256, 420, 259, 0x70ffffff);
-        rect(112, 256, 112 + 308 * prog, 259, ac);
-        rect(110 + 308 * prog, 250, 114 + 308 * prog, 262, ac);
+        rrect(112, 255, 420, 260, 2.5f, 0x70ffffff);
+        rrect(112, 255, 112 + 308 * prog, 260, 2.5f, ac);
+        rrect(108 + 308 * prog, 250, 116 + 308 * prog, 262, 4, ac);
     }
     rect(0, 0, SCR_W, SCR_H, ((u32)(en * en * 22) << 24) | 0x00ffffffu);
     if (opt_flash && next_drop < ndrops) {
@@ -1797,19 +2127,6 @@ static void cfg_load(void) {
 }
 
 /* ---------- общие элементы интерфейса ---------- */
-static void txtc(int cxc, int row, u32 col, const char *fmt, ...) {
-    char b[128];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
-    va_end(ap);
-    int x = cxc - (int)strlen(b) / 2;
-    if (x < 0) x = 0;
-    pspDebugScreenSetXY(x, row);
-    pspDebugScreenSetTextColor(col);
-    pspDebugScreenPuts(b);
-}
-
 static void menu_bg(void) {
     float t = (float)(sceKernelGetSystemTimeLow() & 0xffffff) / 1e6f;
     float ph = fmodf(t * 0.5f, 1.0f);
@@ -1831,10 +2148,10 @@ static void menu_bg(void) {
 
 static void btn(float x0, float y0, float x1, float y1, int sel, u32 acc) {
     if (sel) {
-        rect(x0, y0, x1, y1, 0xb0703010);
-        rect(x0, y0, x1, y0 + 2, alpha(acc, 0xff));
-        rect(x0, y1 - 2, x1, y1, alpha(acc, 0xff));
-        rect(x0, y0, x0 + 4, y1, alpha(acc, 0xff));
+        rring(x0 - 3, y0 - 3, x1 + 3, y1 + 3, 11, 3, alpha(acc, 0x45));
+        rrect(x0, y0, x1, y1, 8, 0xc0703010);
+        rrect(x0 + 1.5f, y0 + 1.5f, x1 - 1.5f, y0 + (y1 - y0) * 0.45f, 6, alpha(0xffffff, 0x1c));
+        rring(x0, y0, x1, y1, 8, 2, alpha(acc, 0xff));
     } else glass(x0, y0, x1, y1, RGB(120, 80, 255));
 }
 
@@ -1953,7 +2270,7 @@ static void settings_screen(void) {
         rect(16, 44, 176, 46, alpha(rainbow((float)t, 0.95f), 255));
         for (int i = 0; i < 4; i++) btn(16, 72 + 32 * i, 300, 96 + 32 * i, i == sel, RGB(80, 220, 255));
         frame_gu_end();
-        txt(2, 3, 0xff00ffff, "S E T T I N G S");
+        txtp(16, 18, 17.0f, 0xff00ffff, "SETTINGS");
         const char *lab[4] = {"AUDIO SYNC", "VOLUME", "BACKGROUND VISUALS", "SCREEN FLASHES"};
         char val[32];
         for (int i = 0; i < 4; i++) {
@@ -1962,15 +2279,15 @@ static void settings_screen(void) {
             if (i == 2) snprintf(val, sizeof val, "< %s >", opt_bg ? "ON" : "OFF");
             if (i == 3) snprintf(val, sizeof val, "< %s >", opt_flash ? "ON" : "OFF");
             u32 col = i == sel ? 0xff00ffff : 0xffffffff;
-            txt(4, 10 + 4 * i, col, "%s", lab[i]);
-            txt(27, 10 + 4 * i, col, "%s", val);
+            txtp(30, 72 + 32 * i + 7, 11.0f, col, "%s", lab[i]);
+            txtp(196, 72 + 32 * i + 7, 11.0f, col, "%s", val);
         }
         if (sel == 0) {
-            txt(2, 28, 0xffc0c0c0, "Blocks arrive BEFORE the beat: lower the value.");
-            txt(2, 29, 0xffc0c0c0, "Blocks arrive AFTER the beat: raise the value.");
+            txtp(16, 226, 8.5f, 0xffc0c0c0, "Blocks arrive BEFORE the beat: lower the value.");
+            txtp(16, 238, 8.5f, 0xffc0c0c0, "Blocks arrive AFTER the beat: raise the value.");
         }
-        if (sel == 3) txt(2, 28, 0xffc0c0c0, "Turn off strobing colors during drops.");
-        txt(2, 32, 0xff80ff80, "UP/DOWN select   LEFT/RIGHT change   O back");
+        if (sel == 3) txtp(16, 226, 8.5f, 0xffc0c0c0, "Turn off strobing colors during drops.");
+        txtp(16, 255, 7.5f, 0xff80ff80, "UP / DOWN  select      LEFT / RIGHT  change      O  back");
         frame_swap();
     }
     cfg_save();
@@ -2027,13 +2344,13 @@ static int ride_screen(const char *title, const char *artist, const char *fname)
         }
         btn(150, 200, 330, 224, 1, ramp(0.5f + 0.5f * sinf((float)t * 3)));
         frame_gu_end();
-        txtc(30, 3, 0xff00ffff, "%.40s", title);
-        txtc(30, 4, 0xffc0c0c0, "%.40s", artist[0] ? artist : "Unknown artist");
+        txtpc(240, 24, 15.0f, 0xff00ffff, "%.40s", title);
+        txtpc(240, 44, 9.0f, 0xffc0c0c0, "%.40s", artist[0] ? artist : "Unknown artist");
         int d = (int)duration;
-        txtc(30, 21, 0xffffffff, "TIME %d:%02d    BPM %d    INTENSITY %d%%", d / 60, d % 60, song_bpm, song_int);
-        txtc(30, 23, 0xffc0c0c0, "MODE %s    DIFFICULTY %s    BEST %d", MN[mode], DN[diff], best);
-        txtc(30, 26, 0xffffffff, "START RIDE  [X]");
-        txtc(30, 30, 0xff80ff80, "[O] BACK");
+        txtpc(240, 168, 9.5f, 0xffffffff, "TIME  %d:%02d      BPM  %d      INTENSITY  %d%%", d / 60, d % 60, song_bpm, song_int);
+        txtpc(240, 183, 8.5f, 0xffc0c0c0, "MODE  %s      DIFFICULTY  %s      BEST  %d", MN[mode], DN[diff], best);
+        txtpc(240, 205, 12.0f, 0xffffffff, "START RIDE   X");
+        txtpc(240, 238, 8.0f, 0xff80ff80, "O  BACK");
         frame_swap();
     }
 }
@@ -2257,57 +2574,57 @@ static void play(const char *path, const char *fname, const char *title, const c
         /* HUD */
         float inow = idx_f(intA, now);
         if (!finished) {
-            txt(1, 1, 0xff00ffff, "SCORE %d", score);
-            txt(1, 2, 0xff80ff80, "COMBO %d", combo);
-            txt(1, 3, 0xffffffff, "MULT  x%d", mult());
-            txtc(30, 1, 0xffffffff, "%.22s", title);
-            txtc(30, 2, 0xffc0c0c0, "%.22s", artist[0] ? artist : "-");
-            txtc(30, 3, 0xff00ffff, "%s / %s", MN[mode], DN[diff]);
-            txt(43, 1, 0xffffffff, "BPM %d", song_bpm);
-            txt(43, 2, 0xffc0c0c0, "INT %d%%", (int)(inow * 100));
-            txt(43, 3, 0xff80ffff, "SPD %d%%", 100 + (int)(80 * inow));
+            txtp(14, 7, 8.5f, 0xff00ffff, "SCORE  %d", score);
+            txtp(14, 17, 8.5f, 0xff80ff80, "COMBO  %d", combo);
+            txtp(14, 27, 8.5f, 0xffffffff, "MULT  x%d", mult());
+            txtpc(240, 7, 9.0f, 0xffffffff, "%.22s", title);
+            txtpc(240, 17, 7.5f, 0xffc0c0c0, "%.24s", artist[0] ? artist : "-");
+            txtpc(240, 27, 7.5f, 0xff00ffff, "%s / %s", MN[mode], DN[diff]);
+            txtp(346, 7, 8.5f, 0xffffffff, "BPM  %d", song_bpm);
+            txtp(346, 17, 8.5f, 0xffc0c0c0, "INTENSITY  %d%%", (int)(inow * 100));
+            txtp(346, 27, 8.5f, 0xff80ffff, "SPEED  %d%%", 100 + (int)(80 * inow));
             int cs = (int)(now > 0 ? now : 0), ds = (int)duration;
-            txt(1, 32, 0xffffffff, "%d:%02d/%d:%02d", cs / 60, cs % 60, ds / 60, ds % 60);
-            txt(1, 30, 0xff909090, "START: PAUSE");
+            txtp(8, 252, 8.0f, 0xffffffff, "%d:%02d / %d:%02d", cs / 60, cs % 60, ds / 60, ds % 60);
+            txtp(8, 240, 7.0f, 0xff909090, "START  PAUSE");
             for (int i = 0; i < 4; i++) {
                 int sl = (pop_i - 1 - i) & 3;
                 if (pop_i - 1 - i >= 0 && now < pop_t[sl] + 0.9) {
                     float f = 1 - (float)((now - pop_t[sl]) / 0.9);
                     if (f < 0) f = 0;
-                    txt(23 + i * 7, 5, shade(pop_c[sl], f), "+%d", pop_v[sl]);
+                    txtp(176 + i * 56, 44, 12.0f, shade(pop_c[sl], f), "+%d", pop_v[sl]);
                 }
             }
-            if (now < perfect_until) txtc(30, 22, 0xff00ffff, "PERFECT!");
-            if (now < magnet_until) txtc(30, 10, 0xff40d7ff, "MAGNET %.1f", magnet_until - now);
-            if (now < od_until && ((int)(now * 6) & 1)) txtc(30, 12, 0xff40ffff, "** OVERDRIVE x2 **");
-            if (!started) txtc(30, 15, 0xff00ffff, "GET READY!");
+            if (now < perfect_until) txtpc(240, 170, 15.0f, 0xff00ffff, "PERFECT!");
+            if (now < magnet_until) txtpc(240, 82, 11.0f, 0xff40d7ff, "MAGNET  %.1f", magnet_until - now);
+            if (now < od_until && ((int)(now * 6) & 1)) txtpc(240, 98, 14.0f, 0xff40ffff, "OVERDRIVE  x2");
+            if (!started) txtpc(240, 118, 24.0f, 0xff00ffff, "GET READY!");
         }
         if (paused) {
-            txtc(30, 8, 0xff00ffff, "P A U S E D");
+            txtpc(240, 65, 14.0f, 0xff00ffff, "PAUSED");
             static const char *PM[5] = {"RESUME", "RESTART", "CHANGE MUSIC", "SETTINGS", "MAIN MENU"};
-            for (int i = 0; i < 5; i++) txtc(30, 11 + 3 * i, i == pm_sel ? 0xff00ffff : 0xffffffff, "%s", PM[i]);
+            for (int i = 0; i < 5; i++) txtpc(240, 84 + 24 * i, 12.0f, i == pm_sel ? 0xff00ffff : 0xffffffff, "%s", PM[i]);
         }
         if (finished) {
             float k = (float)(tn - fin_stamp) / 1e6f / 1.2f;
             if (k > 1) k = 1;
-            txtc(30, 4, 0xff00ffff, "R E S U L T S");
-            txt(9, 8, 0xffc0c0c0, "FINAL SCORE");
-            txt(31, 8, 0xffffffff, "%d", (int)(score * k));
-            txt(9, 10, 0xffc0c0c0, "MAX COMBO");
-            txt(31, 10, 0xffffffff, "%d", (int)(maxcombo * k));
-            txt(9, 12, 0xffc0c0c0, "COLLECTED BLOCKS");
-            txt(31, 12, 0xffffffff, "%d / %d", (int)(hits * k), colored_total);
-            txt(9, 14, 0xffc0c0c0, "ACCURACY");
-            txt(31, 14, 0xffffffff, "%d%%", (int)(pc * k));
-            txt(9, 16, 0xffc0c0c0, "SONG COMPLETION");
-            txt(31, 16, 0xffffffff, "100%%");
-            txt(9, 18, 0xffc0c0c0, "PERFECT / GRAY");
-            txt(31, 18, 0xffffffff, "%d / %d", perfects, grays);
-            txt(42, 7, 0xffc0c0c0, "PLAYER RANK");
-            if (place) txtc(30, 20, 0xff00ffff, new_best ? "*** NEW BEST!   LEADERBOARD #%d ***" : "LEADERBOARD  #%d", place);
-            else if (new_best) txtc(30, 20, 0xff00ffff, "*** NEW BEST! ***");
+            txtpc(240, 30, 16.0f, 0xff00ffff, "RESULTS");
+            static const char *RL[6] = {"FINAL SCORE", "MAX COMBO", "COLLECTED BLOCKS", "ACCURACY", "SONG COMPLETION", "PERFECT / GRAY"};
+            char rv[6][32];
+            snprintf(rv[0], 32, "%d", (int)(score * k));
+            snprintf(rv[1], 32, "%d", (int)(maxcombo * k));
+            snprintf(rv[2], 32, "%d / %d", (int)(hits * k), colored_total);
+            snprintf(rv[3], 32, "%d%%", (int)(pc * k));
+            snprintf(rv[4], 32, "100%%");
+            snprintf(rv[5], 32, "%d / %d", perfects, grays);
+            for (int i = 0; i < 6; i++) {
+                txtp(76, 58 + 17 * i, 9.0f, 0xffc0c0c0, "%s", RL[i]);
+                txtp(246, 58 + 17 * i, 9.0f, 0xffffffff, "%s", rv[i]);
+            }
+            txtp(322, 54, 8.0f, 0xffc0c0c0, "PLAYER RANK");
+            if (place) txtpc(240, 157, 9.5f, 0xff00ffff, new_best ? "NEW BEST!   LEADERBOARD #%d" : "LEADERBOARD  #%d", place);
+            else if (new_best) txtpc(240, 157, 9.5f, 0xff00ffff, "NEW BEST!");
             static const char *RM[3] = {"PLAY AGAIN", "SELECT ANOTHER SONG", "MAIN MENU"};
-            for (int i = 0; i < 3; i++) txtc(30, 22 + 3 * i, i == res_sel ? 0xff00ffff : 0xffffffff, "%s", RM[i]);
+            for (int i = 0; i < 3; i++) txtpc(240, 172 + 24 * i, 12.0f, i == res_sel ? 0xff00ffff : 0xffffffff, "%s", RM[i]);
         }
         frame_swap();
     }
@@ -2394,7 +2711,7 @@ static void track_select(void) {
     if (ntr == 0) scan("ef0:/MUSIC", 0);
     qsort(tr, ntr, sizeof(Track), cmpt);
     int sel = 0, top = 0, rep = 0, stable = 0;
-    const int ROWS = 24;
+    const int ROWS = 22;
     fade_a = 255;
     for (;;) {
         read_pad();
@@ -2434,19 +2751,19 @@ static void track_select(void) {
         menu_bg();
         glass(4, 22, 304, 238, RGB(120, 80, 255));
         glass(310, 22, 476, 238, RGB(80, 200, 255));
-        if (ntr) rect(8, 32 + (sel - top) * 8, 300, 40 + (sel - top) * 8, 0x60ffff00);
+        if (ntr) rrect(8, 31 + (sel - top) * 9, 300, 41 + (sel - top) * 9, 4, 0x70ffd000);
         for (int i = 0; i < 8; i++) {
             float h = prev_on ? live_band[i] * 50 : 4 + 3 * sinf((float)t * 2 + i);
             rect(322 + i * 18.0f, 232 - h, 322 + i * 18.0f + 14, 232, alpha(rainbow((float)t * 0.3f + i * 0.4f, 0.95f), 220));
         }
         frame_gu_end();
-        txtc(30, 1, 0xff00ffff, "S E L E C T   M U S I C");
+        txtpc(240, 6, 12.0f, 0xff00ffff, "SELECT MUSIC");
         if (!ntr) {
             txtc(20, 14, 0xff4040ff, "No mp3/wav found. Put files into ms0:/MUSIC");
         } else {
             for (int i = 0; i < ROWS && top + i < ntr; i++) {
                 int k = top + i;
-                txt(1, 4 + i, k == sel ? 0xff00ffff : 0xffffffff, "%.36s", tr[k].name);
+                txtp(12, 32 + i * 9, 8.0f, k == sel ? 0xff00ffff : 0xffffffff, "%.40s", tr[k].name);
             }
             Track *c = &tr[sel];
             if (c->tags_done) {
@@ -2475,8 +2792,8 @@ static void track_select(void) {
             }
             if (prev_on && strcmp(prev_path, c->path) == 0) txt(40, 21, 0xff40d7ff, "* PREVIEW PLAYING *");
         }
-        txt(1, 31, 0xff80ff80, "UP/DOWN browse  L/R page  LEFT/RIGHT difficulty");
-        txt(1, 32, 0xff80ff80, "TRIANGLE preview   X start   O back");
+        txtp(8, 242, 7.5f, 0xff80ff80, "UP / DOWN  browse     L / R  page     LEFT / RIGHT  difficulty");
+        txtp(8, 254, 7.5f, 0xff80ff80, "TRIANGLE  preview     X  start     O  back");
         frame_swap();
     }
     cfg_save();
@@ -2514,16 +2831,16 @@ static void modes_screen(void) {
         for (int i = 0; i < 3; i++) btn(16, 72 + 32 * i, 300, 96 + 32 * i, i == sel, RGB(80, 220, 255));
         menu_ship(t);
         frame_gu_end();
-        txt(2, 3, 0xff00ffff, "G A M E   M O D E S");
+        txtp(16, 18, 17.0f, 0xff00ffff, "GAME MODES");
         const char *lab[3] = {"MODE", "SHIP", "DIFFICULTY"};
         const char *val[3] = {MN[mode], SN[ship_sel], DN[diff]};
         for (int i = 0; i < 3; i++) {
             u32 col = i == sel ? 0xff00ffff : 0xffffffff;
-            txt(4, 10 + 4 * i, col, "%s", lab[i]);
-            txt(20, 10 + 4 * i, col, "< %s >", val[i]);
+            txtp(30, 72 + 32 * i + 7, 11.0f, col, "%s", lab[i]);
+            txtp(150, 72 + 32 * i + 7, 11.0f, col, "< %s >", val[i]);
         }
-        txt(2, 24, 0xffc0c0c0, "%s", sel == 0 ? MD[mode] : sel == 1 ? SD[ship_sel] : DD[diff]);
-        txt(2, 32, 0xff80ff80, "UP/DOWN select   LEFT/RIGHT change   O back");
+        txtp(16, 190, 8.5f, 0xffc0c0c0, "%s", sel == 0 ? MD[mode] : sel == 1 ? SD[ship_sel] : DD[diff]);
+        txtp(16, 255, 7.5f, 0xff80ff80, "UP / DOWN  select      LEFT / RIGHT  change      O  back");
         frame_swap();
     }
     cfg_save();
@@ -2572,12 +2889,12 @@ static void main_menu(void) {
             sceGuDrawArray(GU_LINE_STRIP, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 41, 0, wv);
         }
         frame_gu_end();
-        txt(2, 3, 0xff00ffff, "P S P S U R F");
-        txt(2, 5, 0xff808080, "neon music runner");
-        for (int i = 0; i < 5; i++) txt(4, 10 + 4 * i, i == sel ? 0xff00ffff : 0xffffffff, "%s", LB[i]);
-        if (prev_on) txtc(30, 30, 0xff40d7ff, "NOW PLAYING: %.34s", prev_name);
-        else if (last_name[0]) txtc(30, 30, 0xff909090, "LAST: %.40s", last_name);
-        txt(1, 32, 0xff80ff80, "UP/DOWN select   X confirm");
+        txtp(18, 12, 22.0f, 0xff00ffff, "PSPSURF");
+        txtp(20, 41, 7.5f, 0xff909090, "NEON  MUSIC  RUNNER");
+        for (int i = 0; i < 5; i++) txtp(34, 72 + 32 * i + 7, 12.0f, i == sel ? 0xff00ffff : 0xffffffff, "%s", LB[i]);
+        if (prev_on) txtpc(240, 242, 8.5f, 0xff40d7ff, "NOW PLAYING   %.34s", prev_name);
+        else if (last_name[0]) txtpc(240, 242, 8.5f, 0xff909090, "LAST   %.40s", last_name);
+        txtpc(240, 256, 7.5f, 0xff80ff80, "UP / DOWN  select        X  confirm");
         frame_swap();
     }
 }
@@ -2616,6 +2933,7 @@ int main(int argc, char **argv) {
     pspDebugScreenInit();
     pspDebugScreenEnableBackColor(0);
     gu_setup();
+    font_init();
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
     cfg_load();
